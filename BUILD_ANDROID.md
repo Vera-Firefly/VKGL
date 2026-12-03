@@ -8,33 +8,26 @@ establish complete feature support.
 
 - ARM64 Android 7.0 / API 24 or newer with Vulkan and `VK_KHR_maintenance1`.
 - Android NDK r29 (`29.0.14206865`).
-- For the sample APK: Python 3, JDK 17 and an Android SDK with platform files,
-  `aapt`, `zipalign` supporting `-P`, and `apksigner`.
 
 ## Build
 
-From the repository root in PowerShell, with `ANDROID_NDK_HOME`,
-`ANDROID_HOME` and `JAVA_HOME` pointing to the installed tools:
+From the repository root in PowerShell, with `ANDROID_NDK_HOME` pointing to the
+installed NDK:
 
 ```powershell
 & "$env:ANDROID_NDK_HOME/ndk-build.cmd" `
   NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk `
   NDK_APPLICATION_MK=./Application.mk -j8
-
-python tools/build_smoke.py --sdk "$env:ANDROID_HOME" `
-  --ndk "$env:ANDROID_NDK_HOME" --jdk "$env:JAVA_HOME"
 ```
 
 On Linux/macOS, invoke the NDK's `ndk-build` executable with the same make
-arguments. The sample packager selects the newest installed SDK platform and
-build tools.
+arguments.
 
 | Output | Purpose |
 | --- | --- |
 | `libs/arm64-v8a/libVKGL32.so` | GL entry points, native EGL implementation and Vulkan backend |
 | `libs/arm64-v8a/libVKGL32_EGL.so` | Public EGL forwarding entry points |
 | `libs/arm64-v8a/libc++_shared.so` | C++ runtime for the default build |
-| `build/smoke/vkgl-smoke.apk` | Signed debug NativeActivity sample |
 
 Package all three shared libraries from the default build together. Hosts with
 an existing C++ runtime can use the isolated static-runtime build described in
@@ -43,8 +36,8 @@ an existing C++ runtime can use the isolated static-runtime build described in
 ## Native integration
 
 [ANDROID_BRIDGE.md](ANDROID_BRIDGE.md) describes library loading, procedure
-resolution, EGL configuration, thread ownership, native window lifetime and the
-PGW bridge callbacks. Use desktop GL headers from `include/Khronos/GL`.
+resolution, EGL configuration, thread ownership and native window lifetime.
+Use desktop GL headers from `include/Khronos/GL`.
 
 ## Checks
 
@@ -62,26 +55,12 @@ build\texture-upload-test.exe
 These cover geometry bounds, shader rewriting, uniform packing, submission and
 draw batching, and pixel upload conversion.
 
-Install and run the native sample with SDK platform tools:
-
-```powershell
-& "$env:ANDROID_HOME/platform-tools/adb.exe" install -r build/smoke/vkgl-smoke.apk
-& "$env:ANDROID_HOME/platform-tools/adb.exe" shell am start -n org.vkgl.smoke/android.app.NativeActivity
-& "$env:ANDROID_HOME/platform-tools/adb.exe" logcat -s VKGLSmoke:I
-```
-
-The sample exercises clear/draw, texture and PBO uploads, framebuffer attachments,
-buffer mapping, shader reuse, vertex inputs, uniform/sampler snapshots and EGL
-lifecycle. Its `PASS` markers record API completion; inspect rendered output
-separately. Uniform/scissor and ordered-upload visual checks currently fail with
-black output. GPU synchronization and GL/EGL conformance have not been validated.
-
 ## Runtime limits and diagnostics
 
 - The EGL layer supports a desktop OpenGL window subset: RGBA8, depth24/stencil8,
   no MSAA, identical draw/read surfaces and FIFO presentation at interval 1.
   Shared contexts, OpenGL ES, pbuffers, pixmaps and surfaceless rendering are
-  unsupported. The PGW bridge permits one window context.
+  unsupported.
 - Basic 2D/rectangle uploads support unsigned-byte R/RG/RGB/RGBA and BGR/BGRA,
   plus packed unsigned 8:8:8:8 RGBA/BGRA. Client data is copied before returning
   and queued in draw order. PBO reads synchronize with pending backend work.

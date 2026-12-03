@@ -101,46 +101,24 @@ with `eglReleaseThread`, and release all bridge-owned native window references.
 Retaining an `ANativeWindow` reference does not keep a destroyed Android surface
 usable for presentation.
 
-## PGW native bridge mapping
+## Host integration
 
-In Pojav-Glow-Worm, `app/src/main/jni/ctxbridges/vkgl_bridge.c` implements this
-lifecycle with `vkgl_bridge.h` and `common.h`. It also uses the launcher's
-`environ/environ.h` state and `pojav/log.h` logging. These callbacks are native
-launcher interfaces, not exported VKGL symbols:
+Store the library handle, resolved entry points, EGL display/config/context and
+surface in the host bridge. Route the host's context creation, binding, swap,
+window replacement and shutdown callbacks through this state. Initialize EGL
+handles to their `EGL_NO_*` values and stop initialization when a required call
+fails.
 
-| Callback | Responsibility |
-| --- | --- |
-| `vkgl_init` | Load the DSO, resolve EGL and choose the window config |
-| `vkgl_init_context` | Create one context; reject shared/secondary contexts |
-| `vkgl_setup_window` / `vkgl_release_window` | Queue a retained native window or its removal |
-| `vkgl_make_current` / `vkgl_get_current` | Bind/unbind or query the rendering thread's context |
-| `vkgl_swap_buffers` | Consume pending window changes and present |
-| `vkgl_swap_interval` | Select the supported FIFO interval |
-| `vkgl_terminate` | Release EGL objects and retained native windows |
-
-Register the callbacks in `ctxbridges/bridge_tbl.h`, add `RENDERER_VKGL` in
-`renderer_config.h`, and compile the C bridge in the native `Android.mk`.
-Route native initialization, context binding, swap, window release and shutdown
-to this bridge in `pojav/egl_bridge.c`.
-
-The native loader consumes these environment variables:
-
-| Variable | Value |
-| --- | --- |
-| `POJAV_RENDERER` | `vkgl` |
-| `POJAV_VKGL_LIB` | Absolute installed path of `libVKGL32.so` |
-| `POJAVEXEC_EGL` | Absolute installed path of `libVKGL32_EGL.so` |
-
-PGW's `glxshim/glxshim.cpp` exposes `glXGetProcAddress` and
-`glXGetProcAddressARB` through the selected EGL shim for LWJGL. The SDL shim's
-GL lookup loads `POJAV_VKGL_LIB` and calls `vkglGetProcAddress` directly.
+If a GL consumer expects `glXGetProcAddress` or `glXGetProcAddressARB`, provide a
+host shim that forwards procedure queries to `vkglGetProcAddress`. Consumers
+with a configurable procedure resolver can use it directly. Resolve the public
+`eglGetProcAddress` from the `libVKGL32_EGL.so` handle when an EGL shim is required.
 
 ## C++ runtime isolation
 
 The default build uses `c++_shared`; bundle its matching `libc++_shared.so`.
-PGW instead embeds a static C++ runtime to coexist with its other native libraries.
-Its `scripts/update-vkgl.ps1` builds VKGL with `APP_STL=c++_static`,
-`-Wl,--exclude-libs,ALL` and this linker version script:
+A host with an existing C++ runtime can embed a private static runtime instead.
+Save the following linker version script as `build/exports.map`:
 
 ```text
 {
@@ -154,7 +132,20 @@ Its `scripts/update-vkgl.ps1` builds VKGL with `APP_STL=c++_static`,
 };
 ```
 
-The script uses separate `obj/pojav` and `libs/pojav` directories, checks for
-unwanted shared C++ dependencies and exported C++ runtime symbols, then copies
-the two renderer libraries into PGW's ARM64 `jniLibs`. Rebuild and copy the pair
-together whenever the native VKGL implementation changes.
+Build with separate output directories to isolate the static-runtime variant:
+
+```powershell
+$exports = (Resolve-Path build/exports.map).Path.Replace('\', '/')
+& "$env:ANDROID_NDK_HOME/ndk-build.cmd" `
+  NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk `
+  NDK_APPLICATION_MK=./Application.mk APP_STL=c++_static `
+  "APP_LDFLAGS=-Wl,--exclude-libs,ALL -Wl,--version-script=$exports" `
+  NDK_OUT=./obj/isolated NDK_LIBS_OUT=./libs/isolated -j8
+```
+
+Create `build/` before saving the version script. When changing linker flags or
+the script, clean this build variant before rebuilding; `ndk-build` does not
+track these changes. Use the NDK's `llvm-readelf -d` and
+`llvm-readelf --dyn-syms --wide` to verify that the resulting libraries have no
+`libc++_shared.so` dependency and expose no C++ runtime symbols such as `__ndk1`.
+Package both libraries from `libs/isolated/arm64-v8a` together.
