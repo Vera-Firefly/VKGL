@@ -49,6 +49,8 @@ namespace OpenGL
                                    const size_t&              in_size);
         bool set_buffer_usage     (const GLuint&              in_id,
                                    const OpenGL::BufferUsage& in_usage);
+        void set_mapping(GLuint id, void* pointer, uint64_t offset, uint64_t length,
+                         BufferAccess access, GLbitfield flags);
 
     protected:
         /* Protected functions */

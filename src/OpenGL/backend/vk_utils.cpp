@@ -5,6 +5,7 @@
 #include "Common/macros.h"
 #include "OpenGL/backend/vk_utils.h"
 #include "OpenGL/frontend/gl_program_manager.h"
+#include "OpenGL/frontend/gl_buffer_manager.h"
 #include "OpenGL/frontend/gl_state_manager.h"
 #include "OpenGL/frontend/gl_vao_manager.h"
 #include "OpenGL/frontend/gl_formats.h"
@@ -45,6 +46,18 @@ OpenGL::GLContextStateBindingReferencesUniquePtr OpenGL::VKUtils::create_gl_cont
                                                         std::move(vao_reference_ptr) )
         );
         vkgl_assert(result_ptr != nullptr);
+        const OpenGL::VertexArrayObjectState* vao_state = nullptr;
+        const auto& vao_payload = result_ptr->vao_reference_ptr->get_payload();
+        vao_manager_ptr->get_vao_state_ptr(vao_payload.id, &vao_payload.time_marker, &vao_state);
+        auto buffer_manager = in_frontend_managers_ptr->get_buffer_manager_ptr();
+        result_ptr->vertex_buffer_references.resize(vao_state->vertex_attribute_arrays.size());
+        for (size_t i = 0; i < vao_state->vertex_attribute_arrays.size(); ++i) {
+            const auto& attribute = vao_state->vertex_attribute_arrays[i];
+            if (attribute.enabled && attribute.buffer_binding_ptr)
+                result_ptr->vertex_buffer_references[i] = buffer_manager->acquire_current_latest_snapshot_reference(attribute.buffer_binding_ptr->get_payload().id);
+        }
+        if (vao_state->element_array_buffer_binding_ptr)
+            result_ptr->index_buffer_reference = buffer_manager->acquire_current_latest_snapshot_reference(vao_state->element_array_buffer_binding_ptr->get_payload().id);
     }
 
 end:
@@ -338,7 +351,7 @@ Anvil::BufferUsageFlags OpenGL::VKUtils::get_buffer_usage_flags_for_gl_buffer(co
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    Anvil::BufferUsageFlags result = Anvil::BufferUsageFlagBits::NONE;
+    Anvil::BufferUsageFlags result = Anvil::BufferUsageFlagBits::TRANSFER_SRC_BIT | Anvil::BufferUsageFlagBits::TRANSFER_DST_BIT;
 
     vkgl_assert(in_buffer_targets_ptr != nullptr);
 
@@ -518,10 +531,10 @@ Anvil::Filter OpenGL::VKUtils::get_anvil_filter_for_min_filter(const OpenGL::Tex
 	{
 		case OpenGL::TextureMinFilter::Nearest:
 		case OpenGL::TextureMinFilter::Nearest_Mipmap_Nearest:
-		case OpenGL::TextureMinFilter::Linear_Mipmap_Nearest:
+		case OpenGL::TextureMinFilter::Nearest_Mipmap_Linear:
 																		result = Anvil::Filter::NEAREST;		break;
 		case OpenGL::TextureMinFilter::Linear:
-		case OpenGL::TextureMinFilter::Nearest_Mipmap_Linear:
+		case OpenGL::TextureMinFilter::Linear_Mipmap_Nearest:
 		case OpenGL::TextureMinFilter::Linear_Mipmap_Linear:
 																		result = Anvil::Filter::LINEAR;		break;
 		
@@ -544,10 +557,10 @@ Anvil::SamplerMipmapMode OpenGL::VKUtils::get_anvil_mipmap_mode_for_min_filter(c
 	{
 		case OpenGL::TextureMinFilter::Nearest:
 		case OpenGL::TextureMinFilter::Nearest_Mipmap_Nearest:
-		case OpenGL::TextureMinFilter::Nearest_Mipmap_Linear:
+		case OpenGL::TextureMinFilter::Linear_Mipmap_Nearest:
 																		result = Anvil::SamplerMipmapMode::NEAREST;		break;
 		case OpenGL::TextureMinFilter::Linear:
-		case OpenGL::TextureMinFilter::Linear_Mipmap_Nearest:
+		case OpenGL::TextureMinFilter::Nearest_Mipmap_Linear:
 		case OpenGL::TextureMinFilter::Linear_Mipmap_Linear:
 																		result = Anvil::SamplerMipmapMode::LINEAR;		break;
 		

@@ -31,7 +31,6 @@ namespace OpenGL
 
     private:
         /* Private type definition */
-        typedef uint64_t GLStateHash;
 
         typedef struct GLState
         {
@@ -119,9 +118,8 @@ namespace OpenGL
             GLState(const OpenGL::ContextState*                    in_context_state_ptr,
                     const OpenGL::GLContextStateBindingReferences* in_context_state_binding_refs_ptr);
 
-            GLStateHash get_hash() const;
+            std::string get_key(const OpenGL::GLVAOManager* vao_manager) const;
 
-            bool operator==(const OpenGL::ContextState* in_context_state_ptr);
         } GLState;
 
         typedef struct GFXPipelineProps
@@ -175,7 +173,7 @@ namespace OpenGL
         IBackend*                     const m_backend_ptr;
         const IContextObjectManagers* const m_frontend_ptr;
 
-        std::unordered_map<GLStateHash, std::unordered_map<OpenGL::RenderPassHash, std::unordered_map<uint32_t /* subpass id */, std::array<GFXPipelinePropsUniquePtr, VK_PRIMITIVE_TOPOLOGY_END_RANGE + 1> > > > m_gfx_pipeline_props_map;
+        std::unordered_map<std::string, std::unordered_map<OpenGL::RenderPassHash, std::unordered_map<uint32_t /* subpass id */, std::array<GFXPipelinePropsUniquePtr, VK_PRIMITIVE_TOPOLOGY_END_RANGE + 1> > > > m_gfx_pipeline_props_map;
         mutable VKGL::SharedMutex                                                                                                                                                                                 m_rw_mutex;
     };
 }

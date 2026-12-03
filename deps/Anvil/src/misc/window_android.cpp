@@ -1,4 +1,5 @@
 #include "misc/window_android.h"
+#include <android/native_window.h>
 
 
 Anvil::WindowUniquePtr Anvil::WindowAndroid::create(
@@ -42,10 +43,14 @@ Anvil::WindowAndroid::WindowAndroid(
     /* NOTE: Window title/size info is extracted at init time */
     m_window         = in_window_handle;
     m_window_owned   = false;
+    ANativeWindow_acquire(m_window);
+    m_width = ANativeWindow_getWidth(m_window);
+    m_height = ANativeWindow_getHeight(m_window);
 }
 
 Anvil::WindowAndroid::~WindowAndroid()
 {
+    ANativeWindow_release(m_window);
 }
 
 /** Please see header for specification */

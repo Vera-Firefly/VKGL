@@ -226,7 +226,8 @@ namespace OpenGL
         void* map_buffer               (const GLuint&               in_id,
                                         const OpenGL::BufferAccess& in_access,
                                         const GLintptr&             in_start_offset,
-                                        const GLsizeiptr&           in_length) final;
+                                        const GLsizeiptr&           in_length,
+                                        GLbitfield                 in_flags = 0) final;
         bool  unmap_buffer             (const GLuint&               in_id)     final;
 
         void compile_shader  (const GLuint& in_id)         final;
@@ -447,13 +448,25 @@ namespace OpenGL
         bool init             ();
         bool init_anvil       ();
         bool init_capabilities();
+        void upload_texture_2d(GLuint id, GLint level, GLint x, GLint y, GLsizei width,
+                               GLsizei height, PixelFormat format, PixelType type, const void* pixels,
+                               bool allocate_only);
         
-        bool update_texture_reference_for_uniform_resources(const OpenGL::SPIRVBlobID& in_spirv_id);
+        bool update_texture_reference_for_uniform_resources(const OpenGL::SPIRVBlobID& in_spirv_id, OpenGL::GLContextStateBindingReferences* bindings);
 
         VkBool32 on_debug_callback_received(Anvil::DebugMessageSeverityFlags in_severity,
                                             const char*                      in_message_ptr) const;
 
         /* Private variables */
+
+        struct MappedBuffer
+        {
+            std::vector<uint8_t> bytes;
+            GLintptr offset;
+            BufferAccess access;
+            GLbitfield flags;
+        };
+        std::unordered_map<GLuint, MappedBuffer> m_mapped_buffers;
 
         VKBufferManagerUniquePtr                                      m_buffer_manager_ptr;
         std::unordered_map<OpenGL::BackendCapability, CapabilityData> m_capabilities;
@@ -474,6 +487,9 @@ namespace OpenGL
         const VKGL::IWSIContext*                                      m_wsi_context_ptr;
 
         std::vector<VKGL::FenceUniquePtr> m_enqueued_present_fence_ptrs;
+        double m_profile_finish_ms = 0, m_profile_upload_ms = 0, m_profile_map_ms = 0;
+        uint32_t m_profile_uploads = 0, m_profile_maps = 0, m_profile_frames = 0;
+        std::chrono::steady_clock::time_point m_profile_frame_start = std::chrono::steady_clock::now();
     };
 };
 #endif /* VKGL_VK_BACKEND_H */

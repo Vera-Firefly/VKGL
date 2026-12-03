@@ -72,10 +72,12 @@ Anvil::Framebuffer* OpenGL::VKFramebufferManager::get_framebuffer(const std::vec
 
                 for (const auto& current_fb_data_ptr : fb_data_ptr_vec)
                 {
-                    vkgl_assert(OpenGL::VKRenderpassManager::is_rp_compatible(current_fb_data_ptr->renderpass_ptr->get_render_pass_create_info(),
-                                                                              in_rp_ptr->get_render_pass_create_info                          () ) );
-
-                    if (current_fb_data_ptr->attachment_ptrs == in_attachments_ptr)
+                    const auto info = current_fb_data_ptr->framebuffer_ptr->get_create_info_ptr();
+                    if (current_fb_data_ptr->attachment_ptrs == in_attachments_ptr &&
+                        info->get_width() == in_width && info->get_height() == in_height &&
+                        info->get_n_layers() == in_n_layers &&
+                        OpenGL::VKRenderpassManager::is_rp_compatible(current_fb_data_ptr->renderpass_ptr->get_render_pass_create_info(),
+                                                                   in_rp_ptr->get_render_pass_create_info()))
                     {
                         result_ptr = current_fb_data_ptr->framebuffer_ptr.get();
 

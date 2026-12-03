@@ -336,6 +336,7 @@ OpenGL::VKSwapchainManager::InternalSwapchainDataUniquePtr OpenGL::VKSwapchainMa
         rendering_surface_ptr = std::move(in_opt_former_swapchain_data_ptr->rendering_surface_ptr);
 
         vkgl_assert(rendering_surface_ptr != nullptr);
+        rendering_surface_ptr->update_surface_extents();
     }
 
     /* 3. Create the swapchain */
@@ -347,6 +348,12 @@ OpenGL::VKSwapchainManager::InternalSwapchainDataUniquePtr OpenGL::VKSwapchainMa
         const Anvil::Format                 swapchain_format  = get_swapchain_format                (in_swapchain_props_ptr,
                                                                                                      rendering_surface_ptr.get());
 
+        Anvil::SurfaceCapabilities surface_caps;
+        if (!rendering_surface_ptr->get_capabilities(dynamic_cast<Anvil::SGPUDevice*>(device_ptr)->get_physical_device(), &surface_caps))
+            goto end;
+        m_n_swapchain_images = std::max(m_n_swapchain_images, surface_caps.min_image_count);
+        if (surface_caps.max_image_count)
+            m_n_swapchain_images = std::min(m_n_swapchain_images, surface_caps.max_image_count);
         create_info_ptr = Anvil::SwapchainCreateInfo::create(device_ptr,
                                                              rendering_surface_ptr.get(),
                                                              window_ptr.get           (),
@@ -374,6 +381,7 @@ OpenGL::VKSwapchainManager::InternalSwapchainDataUniquePtr OpenGL::VKSwapchainMa
 
             goto end;
         }
+        m_n_swapchain_images = swapchain_ptr->get_n_images();
     }
 
     /* 4. Create D/DS/S image & image views, if such were requested for the rendering surface */
@@ -514,6 +522,7 @@ Anvil::Image* OpenGL::VKSwapchainManager::get_ds_image(const OpenGL::TimeMarker&
     auto internal_data_iterator = m_time_marker_to_internal_swapchain_data_map.find(in_time_marker);
     vkgl_assert(internal_data_iterator != m_time_marker_to_internal_swapchain_data_map.end() );
 
+    if (internal_data_iterator->second->ds_image_ptrs.empty()) return nullptr;
     vkgl_assert(internal_data_iterator->second->ds_image_ptrs.size() > in_n_swapchain_image);
     return internal_data_iterator->second->ds_image_ptrs.at(in_n_swapchain_image).get();
 }
@@ -528,6 +537,7 @@ Anvil::ImageView* OpenGL::VKSwapchainManager::get_ds_image_view(const OpenGL::Ti
     auto internal_data_iterator = m_time_marker_to_internal_swapchain_data_map.find(in_time_marker);
     vkgl_assert(internal_data_iterator != m_time_marker_to_internal_swapchain_data_map.end() );
 
+    if (internal_data_iterator->second->ds_image_view_ptrs.empty()) return nullptr;
     vkgl_assert(internal_data_iterator->second->ds_image_view_ptrs.size() > in_n_swapchain_image);
     return internal_data_iterator->second->ds_image_view_ptrs.at(in_n_swapchain_image).get();
 }
@@ -600,6 +610,12 @@ Anvil::Queue* OpenGL::VKSwapchainManager::get_presentable_queue(const OpenGL::Ti
     auto internal_data_iterator = m_time_marker_to_internal_swapchain_data_map.find(in_time_marker);
 
     vkgl_assert(internal_data_iterator != m_time_marker_to_internal_swapchain_data_map.end() );
+
+    // Keep presentation and its completion marker ordered on the rendering queue.
+    auto rendering_queue = m_backend_ptr->get_device_ptr()->get_universal_queue(0);
+    const auto& present_queues = internal_data_iterator->second->presentable_queue_ptrs;
+    if (std::find(present_queues.begin(), present_queues.end(), rendering_queue) != present_queues.end())
+        return rendering_queue;
 
     /* Push the ring buffer start index.. */
     internal_data_iterator->second->n_last_returned_presentable_queue = (1 + internal_data_iterator->second->n_last_returned_presentable_queue) % internal_data_iterator->second->presentable_queue_ptrs.size();
@@ -816,6 +832,7 @@ Anvil::SemaphoreUniquePtr OpenGL::VKSwapchainManager::pop_frame_acquisition_sema
 
     auto                      internal_data_ptr = internal_data_iterator->second.get();
     Anvil::SemaphoreUniquePtr result_sem_ptr    = std::move(internal_data_ptr->frame_acquisition_semaphore_ptrs.back() );
+    internal_data_ptr->frame_acquisition_semaphore_ptrs.pop_back();
 
 	auto delete_callback_for_result_sem_ptr = std::bind(&OpenGL::VKSwapchainManager::on_frame_acquisition_semaphore_out_of_scope,
                                                        this,
@@ -830,9 +847,10 @@ void OpenGL::VKSwapchainManager::recreate_swapchain(const bool& in_defer_till_ac
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    std::lock_guard<std::mutex> lock(m_mutex);
-
-    m_should_recreate_swapchain = true;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_should_recreate_swapchain = true;
+    }
 
     if (!in_defer_till_acquisition)
     {
@@ -861,6 +879,17 @@ void OpenGL::VKSwapchainManager::set_swap_interval(const int32_t& in_swap_interv
 
         m_snapshot_manager_ptr->update_last_modified_time();
     }
+}
+
+void OpenGL::VKSwapchainManager::release_surface()
+{
+    m_backend_ptr->get_frame_graph_ptr()->release_swapchain_image();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_time_marker_to_internal_swapchain_data_map.clear();
+    m_should_recreate_swapchain = false;
+    auto props = static_cast<SwapchainPropsSnapshot*>(m_snapshot_manager_ptr->get_rw_tot_snapshot());
+    props->window_handle = nullptr;
+    m_snapshot_manager_ptr->update_last_modified_time();
 }
 
 void OpenGL::VKSwapchainManager::set_target_window(void* in_window_handle)

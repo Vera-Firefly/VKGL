@@ -215,47 +215,20 @@ OpenGL::UniformResource::BufferBlockInfo::BufferInfo::BufferInfo()
 OpenGL::UniformResource::BufferBlockInfo::BufferBlockInfo()
 {
 	is_default_uniform_buffer = true;
-	buffer_ptr 				= nullptr;
 }
 
 OpenGL::UniformResource::BufferBlockInfo::BufferBlockInfo(const BufferBlockInfo& in_buffer_block_info)
 {
 	is_default_uniform_buffer = in_buffer_block_info.is_default_uniform_buffer;
-	buffer_ptr 				= in_buffer_block_info.buffer_ptr;
-	
-	for (auto& current_in_buffer : in_buffer_block_info.buffers)
-	{
-		buffers.push_back(current_in_buffer);
-	}
-	
-	if (in_buffer_block_info.gl_buffer_reference_ptr != nullptr)
-	{
-		gl_buffer_reference_ptr = in_buffer_block_info.gl_buffer_reference_ptr->clone();
-	}
-	if (in_buffer_block_info.vk_buffer_reference_ptr != nullptr)
-	{
-		vk_buffer_reference_ptr = in_buffer_block_info.vk_buffer_reference_ptr->clone();
-	}
+	snapshot = in_buffer_block_info.snapshot;
+    buffers = in_buffer_block_info.buffers;
 }
 
-OpenGL::UniformResource::BufferBlockInfo::~BufferBlockInfo()
-{
-	if (is_default_uniform_buffer 		&&
-		gl_buffer_reference_ptr != nullptr)
-	{
-		GLuint frontend_buffer = gl_buffer_reference_ptr->get_payload().id;
-		
-		glDeleteBuffers(1,
-                        &frontend_buffer);
-	}
-	
-	gl_buffer_reference_ptr.reset();
-	vk_buffer_reference_ptr.reset();
-}
+OpenGL::UniformResource::BufferBlockInfo::~BufferBlockInfo() = default;
 
 OpenGL::UniformResource::SamplerInfo::SamplerInfo()
 {
-	texture_unit 	= UINT_MAX;
+	texture_unit 	= 0;
 	image_view_ptr = nullptr;
 	sampler_ptr 	= nullptr;
 }
@@ -394,23 +367,6 @@ OpenGL::ContextState::ContextState(IContextObjectManagers* in_frontend_object_ma
     stencil_clear_value              = 0;
     stencil_writemask_back           = ~0;
     stencil_writemask_front          = ~0;
-
-    pack_alignment      = 4;
-    pack_image_height   = 0;
-    pack_lsb_first      = false;
-    pack_row_length     = 0;
-    pack_skip_images    = 0;
-    pack_skip_pixels    = 0;
-    pack_skip_rows      = 0;
-    pack_swap_bytes     = false;
-    unpack_alignment    = 4;
-    unpack_image_height = 0;
-    unpack_lsb_first    = false;
-    unpack_row_length   = 0;
-    unpack_skip_images  = 0;
-    unpack_skip_pixels  = 0;
-    unpack_skip_rows    = 0;
-    unpack_swap_bytes   = false;
 
     hint_fragment_shader_derivative = OpenGL::HintMode::Dont_Care;
     hint_line_smooth                = OpenGL::HintMode::Dont_Care;
@@ -647,23 +603,6 @@ OpenGL::ContextState& OpenGL::ContextState::operator=(const OpenGL::ContextState
     stencil_clear_value              = in_context_state.stencil_clear_value;
     stencil_writemask_back           = in_context_state.stencil_writemask_back;
     stencil_writemask_front          = in_context_state.stencil_writemask_front;
-
-    pack_alignment      = in_context_state.pack_alignment;
-    pack_image_height   = in_context_state.pack_image_height;
-    pack_lsb_first      = in_context_state.pack_lsb_first;
-    pack_row_length     = in_context_state.pack_row_length;
-    pack_skip_images    = in_context_state.pack_skip_images;
-    pack_skip_pixels    = in_context_state.pack_skip_pixels;
-    pack_skip_rows      = in_context_state.pack_skip_rows;
-    pack_swap_bytes     = in_context_state.pack_swap_bytes;
-    unpack_alignment    = in_context_state.unpack_alignment;
-    unpack_image_height = in_context_state.unpack_image_height;
-    unpack_lsb_first    = in_context_state.unpack_lsb_first;
-    unpack_row_length   = in_context_state.unpack_row_length;
-    unpack_skip_images  = in_context_state.unpack_skip_images;
-    unpack_skip_pixels  = in_context_state.unpack_skip_pixels;
-    unpack_skip_rows    = in_context_state.unpack_skip_rows;
-    unpack_swap_bytes   = in_context_state.unpack_swap_bytes;
 
     hint_fragment_shader_derivative = in_context_state.hint_fragment_shader_derivative;
     hint_line_smooth                = in_context_state.hint_line_smooth;

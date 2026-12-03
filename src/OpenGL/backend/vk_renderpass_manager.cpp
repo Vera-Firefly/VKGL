@@ -5,6 +5,46 @@
 #include "OpenGL/backend/vk_renderpass_manager.h"
 #include "Anvil/include/misc/render_pass_create_info.h"
 #include "Anvil/include/wrappers/render_pass.h"
+#include <tuple>
+
+namespace {
+// Compatible render passes can still differ in load/store operations and layouts.
+// Reusing the actual render pass requires those properties to match as well.
+bool same_renderpass(const Anvil::RenderPassCreateInfo* a, const Anvil::RenderPassCreateInfo* b)
+{
+    if (!OpenGL::VKRenderpassManager::is_rp_compatible(a, b)) return false;
+    for (uint32_t i = 0; i < a->get_n_attachments(); ++i) {
+        Anvil::AttachmentType type;
+        a->get_attachment_type(i, &type);
+        Anvil::AttachmentLoadOp al, bl, asl, bsl;
+        Anvil::AttachmentStoreOp as, bs, ass, bss;
+        Anvil::ImageLayout ai, bi, af, bf;
+        if (type == Anvil::AttachmentType::COLOR) {
+            a->get_color_attachment_properties(i, nullptr, nullptr, &al, &as, &ai, &af);
+            b->get_color_attachment_properties(i, nullptr, nullptr, &bl, &bs, &bi, &bf);
+        } else {
+            a->get_depth_stencil_attachment_properties(i, nullptr, nullptr, &al, &as, &asl, &ass, &ai, &af);
+            b->get_depth_stencil_attachment_properties(i, nullptr, nullptr, &bl, &bs, &bsl, &bss, &bi, &bf);
+            if (asl != bsl || ass != bss) return false;
+        }
+        if (std::tie(al, as, ai, af) != std::tie(bl, bs, bi, bf)) return false;
+    }
+    for (uint32_t subpass = 0; subpass < a->get_n_subpasses(); ++subpass) {
+        for (auto type : {Anvil::AttachmentType::COLOR, Anvil::AttachmentType::DEPTH_STENCIL}) {
+            uint32_t count = 0;
+            a->get_subpass_n_attachments(subpass, type, &count);
+            for (uint32_t i = 0; i < count; ++i) {
+                Anvil::RenderPassAttachmentID attachment;
+                Anvil::ImageLayout al, bl;
+                a->get_subpass_attachment_properties(subpass, type, i, &attachment, &al);
+                b->get_subpass_attachment_properties(subpass, type, i, &attachment, &bl);
+                if (al != bl) return false;
+            }
+        }
+    }
+    return true;
+}
+}
 
 OpenGL::VKRenderpassManager::VKRenderpassManager(IBackend* in_backend_ptr)
     :m_backend_ptr(in_backend_ptr)
@@ -47,7 +87,8 @@ Anvil::RenderPass* OpenGL::VKRenderpassManager::get_render_pass(Anvil::RenderPas
 
         if (iterator != m_renderpass_ptr_map.end() )
         {
-            result_ptr = iterator->second;
+            for (auto candidate : iterator->second)
+                if (same_renderpass(candidate->get_render_pass_create_info(), in_rp_create_info_raw_ptr)) { result_ptr = candidate; break; }
         }
     }
     m_rw_mutex.unlock_shared();
@@ -60,9 +101,10 @@ Anvil::RenderPass* OpenGL::VKRenderpassManager::get_render_pass(Anvil::RenderPas
 
             if (iterator != m_renderpass_ptr_map.end() )
             {
-                result_ptr = iterator->second;
+                for (auto candidate : iterator->second)
+                    if (same_renderpass(candidate->get_render_pass_create_info(), in_rp_create_info_raw_ptr)) { result_ptr = candidate; break; }
             }
-            else
+            if (result_ptr == nullptr)
             {
                 auto rp_ptr = Anvil::RenderPass::create(std::move(in_rp_create_info_ptr),
                                                         nullptr); /* in_opt_swapchain_ptr */
@@ -70,7 +112,7 @@ Anvil::RenderPass* OpenGL::VKRenderpassManager::get_render_pass(Anvil::RenderPas
                 vkgl_assert(rp_ptr != nullptr);
 
                 result_ptr                    = rp_ptr.get();
-                m_renderpass_ptr_map[rp_hash] = rp_ptr.get();
+                m_renderpass_ptr_map[rp_hash].push_back(rp_ptr.get());
 
                 m_renderpass_ptrs.push_back(std::move(rp_ptr) );
             }
@@ -337,7 +379,7 @@ bool OpenGL::VKRenderpassManager::is_rp_compatible(const Anvil::RenderPassCreate
                                                                       &rp2_may_alias);
 
                 if (rp1_format       != rp2_format       ||
-                    rp1_sample_count != rp1_sample_count ||
+                    rp1_sample_count != rp2_sample_count ||
                     rp1_may_alias    != rp2_may_alias)
                 {
                     goto end;

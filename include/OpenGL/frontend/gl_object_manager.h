@@ -44,9 +44,6 @@ namespace OpenGL
         {
             bool result = false;
 
-            m_id_manager_ptr->release(in_n_ids,
-                                      in_ids_ptr);
-
             {
                 auto lock = std::unique_lock<std::mutex>(m_mutex);
 
@@ -472,6 +469,10 @@ vkgl_printf("this = %p", this);
                             (n_snapshots == 1 && n_nontot_references == 0) );
 
                 m_object_ptrs.erase(object_iterator);
+                // Keep the name reserved while queued commands/snapshots still
+                // reference the deleted object. Otherwise insert_object collides
+                // with its pending descriptor on the next glGen* call.
+                if (in_id != 0) m_id_manager_ptr->release(1, &in_id);
 
                 result = true;
             }

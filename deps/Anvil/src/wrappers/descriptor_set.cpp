@@ -292,6 +292,8 @@ Anvil::DescriptorSet::DescriptorSet(const Anvil::BaseDevice*          in_device_
 /** Please see header for specification */
 Anvil::DescriptorSet::~DescriptorSet()
 {
+    m_parent_pool_ptr->unregister_from_callbacks(Anvil::DESCRIPTOR_POOL_CALLBACK_ID_POOL_RESET,
+        std::bind(&DescriptorSet::on_parent_pool_reset, this), this);
     Anvil::ObjectTracker::get()->unregister_object(Anvil::ObjectType::DESCRIPTOR_SET,
                                                    this);
 }

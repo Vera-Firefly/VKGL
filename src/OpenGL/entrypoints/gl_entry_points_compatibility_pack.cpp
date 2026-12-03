@@ -1,5 +1,6 @@
 // Compatibility OpenGL Over Core OpenGL
 
+#define GLAPI extern __attribute__((visibility("default")))
 #include "OpenGL/entrypoints/gl_entry_points_pack.h"
 
 
@@ -35,6 +36,8 @@ inline void SET_GL_ERROR(OpenGL::IContextObjectManagers* in_context_ptr,
  * Miscellaneous
  */
 
+#pragma GCC visibility push(default)
+extern "C" {
 void glClearIndex( GLfloat c ){
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
@@ -8312,3 +8315,6 @@ void glPolygonOffsetClamp (GLfloat factor, GLfloat units, GLfloat clamp){
 */
 
 
+
+} // extern "C"
+#pragma GCC visibility pop

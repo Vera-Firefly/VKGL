@@ -3,6 +3,13 @@
  * This code is licensed under MIT license (see LICENSE.txt for details)
  */
 #include "Anvil/include/misc/fence_create_info.h"
+#include "Anvil/include/misc/buffer_create_info.h"
+#include "Anvil/include/wrappers/buffer.h"
+#include "Anvil/include/wrappers/image.h"
+#include "Anvil/include/wrappers/descriptor_set_group.h"
+#include <unordered_set>
+#include <chrono>
+#include <cstdio>
 #include "Anvil/include/misc/framebuffer_create_info.h"
 #include "Anvil/include/misc/image_create_info.h"
 #include "Anvil/include/misc/render_pass_create_info.h"
@@ -17,11 +24,97 @@
 #include "Anvil/include/wrappers/swapchain.h"
 #include "Common/fence.h"
 #include "OpenGL/backend/nodes/vk_acquire_swapchain_image_node.h"
+#include "OpenGL/backend/nodes/vk_image_upload_node.h"
 #include "OpenGL/backend/vk_framebuffer_manager.h"
 #include "OpenGL/backend/vk_gfx_pipeline_manager.h"
 #include "OpenGL/backend/vk_renderpass_manager.h"
 #include "OpenGL/backend/vk_swapchain_manager.h"
 #include "OpenGL/backend/vk_utils.h"
+#include "OpenGL/submission_batch.h"
+#include "OpenGL/draw_pass_batch.h"
+#include "OpenGL/perf_scope.h"
+
+namespace {
+    VkResult wait_for_graph_fence(VkDevice device, const VkFence* fence) {
+        OpenGL::PerfScope profile("gpu_fence");
+        uint32_t seconds = 0;
+        VkResult result;
+        do {
+            result = Anvil::Vulkan::vkWaitForFences(device, 1, fence, VK_TRUE, 1000000000ull);
+            if (result == VK_TIMEOUT) {
+                ++seconds;
+                if ((seconds & (seconds - 1)) == 0)
+                    fprintf(stderr, "[VKGL wait] operation=gpu_fence elapsed_s=%u\n", seconds);
+            }
+        } while (result == VK_TIMEOUT);
+        if (result != VK_SUCCESS) fprintf(stderr, "[VKGL wait] operation=gpu_fence result=%d\n", result);
+        return result;
+    }
+
+    OpenGL::DrawPassBatch::Draw describe_draw(const OpenGL::IVKFrameGraphNode* node) {
+        using namespace OpenGL;
+        DrawPassBatch::Draw result;
+        if (node->get_type() != FrameGraphNodeType::Draw) return result;
+        result.eligible = true;
+        const auto info = node->get_info_ptr();
+        for (const auto& input : info->inputs) {
+            if (input.opt_post_sync_event_ptr || input.opt_post_sync_fence_ptr || input.opt_post_sync_semaphore_ptr) {
+                result.eligible = false;
+                break;
+            }
+            if (input.type == NodeIOType::Buffer) {
+                const auto reads = Anvil::AccessFlagBits::INDEX_READ_BIT |
+                    Anvil::AccessFlagBits::VERTEX_ATTRIBUTE_READ_BIT | Anvil::AccessFlagBits::UNIFORM_READ_BIT;
+                if ((input.buffer_props.access & ~reads) != Anvil::AccessFlagBits::NONE) result.eligible = false;
+                continue;
+            }
+            DrawPassBatch::Attachment attachment = {};
+            if (input.type == NodeIOType::Swapchain_Image) {
+                const auto& props = input.swapchain_image_props;
+                attachment.swapchain = true;
+                attachment.layout = static_cast<uint32_t>(props.color_image_layout);
+                attachment.depth_layout = static_cast<uint32_t>(props.ds_image_layout);
+                attachment.aspects = props.aspects_touched.get_vk();
+                attachment.location = props.fs_output_location;
+            } else if (input.type == NodeIOType::Image) {
+                const auto& props = input.image_props;
+                const auto image = input.image_reference_ptr->get_payload().image_ptr;
+                if (props.image_layout != Anvil::ImageLayout::COLOR_ATTACHMENT_OPTIMAL &&
+                    props.image_layout != Anvil::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+                    props.image_layout != Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                    if (props.access != Anvil::AccessFlagBits::SHADER_READ_BIT) result.eligible = false;
+                    result.sampled_images.push_back(image);
+                    continue;
+                }
+                attachment.image = image;
+                attachment.layout = static_cast<uint32_t>(props.image_layout);
+                attachment.aspects = props.aspects_touched.get_vk();
+                attachment.location = props.fs_output_location;
+                attachment.base_mip = props.subresource_range.base_mip_level;
+                attachment.mip_count = props.subresource_range.level_count;
+                attachment.base_layer = props.subresource_range.base_array_layer;
+                attachment.layer_count = props.subresource_range.layer_count;
+            } else {
+                result.eligible = false;
+                continue;
+            }
+            result.attachments.push_back(attachment);
+        }
+        // Only framebuffer writes have implicit ordering within the shared subpass.
+        for (const auto& output : info->outputs) {
+            bool found = false;
+            for (const auto& attachment : result.attachments) {
+                if (output.type == NodeIOType::Swapchain_Image && attachment.swapchain) found = true;
+                if (output.type == NodeIOType::Image && !attachment.swapchain &&
+                    attachment.image == output.image_reference_ptr->get_payload().image_ptr &&
+                    attachment.layout == static_cast<uint32_t>(output.image_props.image_layout)) found = true;
+            }
+            if (!found || output.opt_post_sync_event_ptr || output.opt_post_sync_fence_ptr || output.opt_post_sync_semaphore_ptr)
+                result.eligible = false;
+        }
+        return result;
+    }
+}
 
 #ifdef max
     #undef max
@@ -63,86 +156,49 @@ void OpenGL::VKFrameGraph::GroupNode::add_io(const OpenGL::NodeIO& in_io,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    /* Check if the base object behind the IO is already exposed .. */
-    auto& group_node_io_ptrs = (in_is_input) ? input_ptrs
-                                             : output_ptrs;
-    bool need_new_io = true;
-
-    for (auto& current_group_node_io_ptr : group_node_io_ptrs)
-    {
-        if (current_group_node_io_ptr->type != in_io.type)
-        {
-            continue;
+    auto& ios = in_is_input ? input_ptrs : output_ptrs;
+    for (auto& io : ios) {
+        if (io->type != in_io.type) continue;
+        bool matches = io->type == OpenGL::NodeIOType::Swapchain_Image;
+        if (io->type == OpenGL::NodeIOType::Buffer)
+            matches = io->buffer_reference_ptr->get_payload().buffer_ptr == in_io.buffer_reference_ptr->get_payload().buffer_ptr;
+        if (io->type == OpenGL::NodeIOType::Image)
+            matches = io->image_reference_ptr->get_payload().image_ptr == in_io.image_reference_ptr->get_payload().image_ptr;
+        if (!matches) continue;
+        if (io->type == OpenGL::NodeIOType::Buffer) {
+            const auto end = std::max(io->buffer_props.start_offset + io->buffer_props.size,
+                                      in_io.buffer_props.start_offset + in_io.buffer_props.size);
+            io->buffer_props.start_offset = std::min(io->buffer_props.start_offset, in_io.buffer_props.start_offset);
+            io->buffer_props.size = end - io->buffer_props.start_offset;
+            io->buffer_props.access |= in_io.buffer_props.access;
+            io->buffer_props.pipeline_stages |= in_io.buffer_props.pipeline_stages;
+        } else if (io->type == OpenGL::NodeIOType::Image) {
+            auto& range = io->image_props.subresource_range;
+            const auto& other = in_io.image_props.subresource_range;
+            auto layer_end = std::max(range.base_array_layer + range.layer_count, other.base_array_layer + other.layer_count);
+            auto mip_end = std::max(range.base_mip_level + range.level_count, other.base_mip_level + other.level_count);
+            range.base_array_layer = std::min(range.base_array_layer, other.base_array_layer);
+            range.base_mip_level = std::min(range.base_mip_level, other.base_mip_level);
+            range.layer_count = layer_end - range.base_array_layer;
+            range.level_count = mip_end - range.base_mip_level;
+            range.aspect_mask |= other.aspect_mask;
+            io->image_props.aspects_touched |= in_io.image_props.aspects_touched;
+            io->image_props.access |= in_io.image_props.access;
+            io->image_props.pipeline_stages |= in_io.image_props.pipeline_stages;
+        } else {
+            auto& props = io->swapchain_image_props;
+            const auto& other = in_io.swapchain_image_props;
+            props.aspects_touched |= other.aspects_touched;
+            props.access |= other.access;
+            props.pipeline_stages |= other.pipeline_stages;
+            if (other.color_image_layout != Anvil::ImageLayout::UNKNOWN) props.color_image_layout = other.color_image_layout;
+            if (other.ds_image_layout != Anvil::ImageLayout::UNKNOWN) props.ds_image_layout = other.ds_image_layout;
         }
-
-        switch (in_io.type)
-        {
-            case OpenGL::NodeIOType::Buffer:
-            {
-                if (current_group_node_io_ptr->buffer_reference_ptr->get_payload().buffer_ptr == in_io.buffer_reference_ptr->get_payload().buffer_ptr)
-                {
-                    /* For transfer ownership purposes, we need to ensure start-end region touched by the group node corresponds
-                     * to the whole region accessed by subnodes. */
-                    current_group_node_io_ptr->buffer_props.start_offset = std::min(current_group_node_io_ptr->buffer_props.start_offset,
-                                                                                    in_io.buffer_props.start_offset);
-                    current_group_node_io_ptr->buffer_props.size         = std::max(current_group_node_io_ptr->buffer_props.size,
-                                                                                    in_io.buffer_props.size);
-                	
-                	need_new_io = false;
-                }
-                
-                break;
-            }
-
-            case OpenGL::NodeIOType::Image:
-            {
-                if (current_group_node_io_ptr->image_reference_ptr->get_payload().image_ptr == in_io.image_reference_ptr->get_payload().image_ptr)
-                {
-                    current_group_node_io_ptr->image_props.subresource_range.base_array_layer = std::min(current_group_node_io_ptr->image_props.subresource_range.base_array_layer,
-                                                                                    						in_io.image_props.subresource_range.base_array_layer);
-                    current_group_node_io_ptr->image_props.subresource_range.base_mip_level = std::min(current_group_node_io_ptr->image_props.subresource_range.base_mip_level,
-                                                                                    						in_io.image_props.subresource_range.base_mip_level);
-                    current_group_node_io_ptr->image_props.subresource_range.layer_count 	= std::max(current_group_node_io_ptr->image_props.subresource_range.layer_count,
-                                                                                    						in_io.image_props.subresource_range.layer_count);
-                    current_group_node_io_ptr->image_props.subresource_range.level_count 	= std::max(current_group_node_io_ptr->image_props.subresource_range.level_count,
-                                                                                    						in_io.image_props.subresource_range.level_count);
-                    
-                    need_new_io = false;
-                }
-                
-                break;
-            }
-
-            case OpenGL::NodeIOType::Swapchain_Image:
-            {
-                /* Last graph node accessing the image has the ultimate take on swapchain image properties that subsequent group node should use.l */
-                current_group_node_io_ptr->swapchain_image_props = in_io.swapchain_image_props;
-
-                need_new_io = false;
-
-                break;
-            }
-
-            default:
-            {
-                vkgl_assert_fail();
-            }
-        }
+        node_io_ptr_to_group_node_io_ptr_map[&in_io] = io.get();
+        return;
     }
-
-    if (need_new_io)
-    {
-        /* A new IO is needed. */
-        group_node_io_ptrs.push_back(
-            NodeIOUniquePtr(new NodeIO(in_io),
-                            std::default_delete<NodeIO>() )
-        );
-
-        vkgl_assert(node_io_ptr_to_group_node_io_ptr_map.find(&in_io) == node_io_ptr_to_group_node_io_ptr_map.end() );
-        node_io_ptr_to_group_node_io_ptr_map[&in_io] = group_node_io_ptrs.back().get();
-    }
-end:
-    ;
+    ios.push_back(NodeIOUniquePtr(new NodeIO(in_io), std::default_delete<NodeIO>()));
+    node_io_ptr_to_group_node_io_ptr_map[&in_io] = ios.back().get();
 }
 
 OpenGL::VKFrameGraph::VKFrameGraph(const OpenGL::IContextObjectManagers* in_frontend_ptr,
@@ -193,9 +249,6 @@ bool OpenGL::VKFrameGraph::bake_barriers(const std::vector<GroupNodeUniquePtr>& 
     {
         /* Each group node is built of multiple "regular" nodes. Command stream generated by executing these nodes in order
          * defines what group node's command buffer does.
-         *
-         * Sounds simple?
-         *
          * Regular nodes may use objects for various purposes, which implies we need to take care of layout transitions and
          * memory barriers in here. Group nodes may use different queue families, meaning we also need to handle ownership transfers,
          * every time a resource being accessed by the node was used on a different queue family by the preceding node.
@@ -247,7 +300,7 @@ bool OpenGL::VKFrameGraph::bake_barriers(const std::vector<GroupNodeUniquePtr>& 
 
             if (current_group_node_queue_family != Anvil::QueueFamilyType::UNDEFINED)
             {
-                current_group_node_ptr->queue_ptr = m_queue_ring_ptr_per_queue_fam.at(current_group_node_queue_family)->get_queue_ptr();
+                current_group_node_ptr->queue_ptr = m_backend_ptr->get_device_ptr()->get_universal_queue(0);
                 vkgl_assert(current_group_node_ptr->queue_ptr != nullptr);
             }
         }
@@ -369,7 +422,7 @@ bool OpenGL::VKFrameGraph::bake_barriers(const std::vector<GroupNodeUniquePtr>& 
                     {
                         Anvil::AccessFlags src_access_mask               = Anvil::AccessFlagBits::NONE;
 
-                        vkgl_assert(do_group_nodes_encapsulate_swapchain_acquire_present_command_stream(in_group_nodes_ptr) ); //< TODO: Protect against problem described for 2)
+                        // Acquisition and layout state survive glFlush/glFinish submissions.
 
                         for (const auto& current_incoming_connection_ptr : current_group_node_ptr->incoming_group_node_connections_ptr)
                         {
@@ -524,8 +577,6 @@ bool OpenGL::VKFrameGraph::bake_framebuffers(const std::vector<GroupNodeUniquePt
     std::vector<Anvil::ImageView*> fb_image_view_ptrs_vec;
     bool                           result                        = false;
 
-    vkgl_assert(m_acquired_swapchain_image_index != UINT32_MAX);
-
     for (auto& current_group_node_ptr : in_group_nodes_ptr)
     {
         Anvil::Framebuffer* fb_ptr = nullptr;
@@ -537,7 +588,7 @@ bool OpenGL::VKFrameGraph::bake_framebuffers(const std::vector<GroupNodeUniquePt
 
         fb_image_view_ptrs_vec.clear();
 
-        for (const auto& current_output_ptr : current_group_node_ptr->output_ptrs)
+        for (const auto current_output_ptr : current_group_node_ptr->renderpass_attachments)
         {
             switch (current_output_ptr->type)
             {
@@ -549,14 +600,15 @@ bool OpenGL::VKFrameGraph::bake_framebuffers(const std::vector<GroupNodeUniquePt
 
                 case OpenGL::NodeIOType::Image:
                 {
-                    const auto image_view_ptr = current_output_ptr->image_reference_ptr->get_payload().image_view_ptr;
+                    const auto image_view_ptr = backend_image_manager_ptr->get_attachment_view(
+                        current_output_ptr->image_reference_ptr,
+                        current_output_ptr->image_props.subresource_range.base_mip_level,
+                        current_output_ptr->image_props.subresource_range.base_array_layer);
                     
                     vkgl_assert(image_view_ptr != nullptr);
                     
                     fb_image_view_ptrs_vec.push_back(image_view_ptr);
                     
-                    vkgl_not_implemented();
-
                     continue;
                 }
 
@@ -652,7 +704,7 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
     {
         auto&                                current_group_node_ptr          (in_group_nodes_ptr.at(n_current_group_node) );
         Anvil::RenderPassCreateInfoUniquePtr rp_create_info_ptr              (new Anvil::RenderPassCreateInfo(m_backend_ptr->get_device_ptr() ));
-        Anvil::RenderPassAttachmentID        rp_image_attachment_id			(UINT32_MAX);
+        std::unordered_map<Anvil::Image*, Anvil::RenderPassAttachmentID> image_attachment_ids;
         Anvil::RenderPassAttachmentID        rp_swapchain_color_attachment_id(UINT32_MAX);
         Anvil::RenderPassAttachmentID        rp_swapchain_ds_attachment_id   (UINT32_MAX);
 
@@ -664,7 +716,7 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
         /* Each group node is allotted a unique RP. RP manager handles potential RP reuse across group nodes.
          *
          * 1. Any output used by the group node = RP attachment.
-         * 2. Each regular node contained within the group node is assigned a unique subpass.
+         * 2. Compatible consecutive draws share subpass zero.
          * 3. Each regular node's image output is associated with a RP attachment by means of a subpass attachment. Image layouts need to be deduced
          *    using context state assocaited with the node.
          * 4. Any intra-graph node dependency needs to be translated to subpass dependencies.
@@ -672,15 +724,10 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
          * 6. Any pipeline stage+access mask dependencies defined for graph node outputs may need to be translated to subpass->external dependencies.
          * 7. TODO: (Not a concern for GL 3.2) Any feedback loops require self-subpass dependencies.
          *
-         * TODO: The above algorithm implies each draw call is assigned a unique subpass which is unacceptable. NEEDS TO BE REVISITED ASAP.
          * TODO: Aliasing support. Need an actual use case to verify implementation.
          */
 
         /* 1) */
-        Anvil::ImageLayout initial_image_layout            			= Anvil::ImageLayout::UNKNOWN;
-        bool               is_image_color_aspect_input_defined   = false;
-        bool               is_image_depth_aspect_input_defined   = false;
-        bool               is_image_stencil_aspect_input_defined = false;
         Anvil::ImageLayout initial_swapchain_color_layout            = Anvil::ImageLayout::UNKNOWN;
         Anvil::ImageLayout initial_swapchain_ds_layout               = Anvil::ImageLayout::UNKNOWN;
         bool               is_swapchain_color_aspect_input_defined   = false;
@@ -697,29 +744,9 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
                     continue;
                 }
                 
-            	case OpenGL::NodeIOType::Image:
-            	{
-                    vkgl_assert(current_input_ptr->image_props.aspects_touched != Anvil::ImageAspectFlagBits::NONE);
-        
-                    if ((current_input_ptr->image_props.aspects_touched & Anvil::ImageAspectFlagBits::COLOR_BIT) != 0)
-                    {
-                        is_image_color_aspect_input_defined  = true;
-                        initial_image_layout           = current_input_ptr->image_props.image_layout; 
-                    }
-        
-                    if (((current_input_ptr->image_props.aspects_touched & Anvil::ImageAspectFlagBits::DEPTH_BIT)   != 0) ||
-                        ((current_input_ptr->image_props.aspects_touched & Anvil::ImageAspectFlagBits::STENCIL_BIT) != 0))
-                    {
-                        vkgl_assert(initial_image_layout == Anvil::ImageLayout::UNKNOWN); //< todo? likely to fire if both depth and stencil aspects are touched.
-        
-                        is_image_depth_aspect_input_defined   |= ((current_input_ptr->image_props.aspects_touched & Anvil::ImageAspectFlagBits::DEPTH_BIT)   != 0);
-                        is_image_stencil_aspect_input_defined |= ((current_input_ptr->image_props.aspects_touched & Anvil::ImageAspectFlagBits::STENCIL_BIT) != 0);
-                        initial_image_layout                = current_input_ptr->image_props.image_layout;
-                    }
-                    
-                    continue;
-                }
-                
+                case OpenGL::NodeIOType::Image:
+                    break;
+
             	case OpenGL::NodeIOType::Swapchain_Image:
             	{
                     vkgl_assert(current_input_ptr->swapchain_image_props.aspects_touched != Anvil::ImageAspectFlagBits::NONE);
@@ -752,7 +779,23 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
             }
         }
 
-        for (const auto& current_output_ptr : current_group_node_ptr->output_ptrs)
+        auto& attachments = current_group_node_ptr->renderpass_attachments;
+        auto add_attachment = [&](const OpenGL::NodeIO* io) {
+            if (io->type == OpenGL::NodeIOType::Buffer) return;
+            if (io->type == OpenGL::NodeIOType::Image &&
+                io->image_props.image_layout != Anvil::ImageLayout::COLOR_ATTACHMENT_OPTIMAL &&
+                io->image_props.image_layout != Anvil::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+                io->image_props.image_layout != Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL) return;
+            for (auto existing : attachments) {
+                if (existing->type == io->type && (io->type == OpenGL::NodeIOType::Swapchain_Image ||
+                    existing->image_reference_ptr->get_payload().image_ptr == io->image_reference_ptr->get_payload().image_ptr)) return;
+            }
+            attachments.push_back(io);
+        };
+        for (const auto& io : current_group_node_ptr->output_ptrs) add_attachment(io.get());
+        for (const auto& io : current_group_node_ptr->input_ptrs) add_attachment(io.get());
+
+        for (const auto current_output_ptr : attachments)
         {
             switch (current_output_ptr->type)
             {
@@ -764,49 +807,33 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
 
                 case OpenGL::NodeIOType::Image:
                 {
-                    auto        image_ptr             	= current_output_ptr->image_reference_ptr->get_payload().image_ptr;
-                    auto        image_create_info_ptr    = (image_ptr != nullptr) ? (image_ptr->get_create_info_ptr() )
-                                                                                        : nullptr;
-
-                    vkgl_assert(image_create_info_ptr      != nullptr);
-                    vkgl_assert(rp_image_attachment_id == UINT32_MAX);
-
-                    const bool is_image_color_aspect_output_defined   = (current_output_ptr->image_props.aspects_touched & Anvil::ImageAspectFlagBits::COLOR_BIT)   != 0;
-                    const bool is_image_depth_aspect_output_defined   = (current_output_ptr->image_props.aspects_touched & Anvil::ImageAspectFlagBits::DEPTH_BIT)   != 0;
-                    const bool is_image_stencil_aspect_output_defined = (current_output_ptr->image_props.aspects_touched & Anvil::ImageAspectFlagBits::STENCIL_BIT) != 0;
-
-                    rp_create_info_ptr->add_color_attachment(image_create_info_ptr->get_format      (),
-                                                             image_create_info_ptr->get_sample_count(),
-                                                             (is_image_color_aspect_input_defined)  ? Anvil::AttachmentLoadOp::LOAD
-                                                                                                        : Anvil::AttachmentLoadOp::DONT_CARE,
-                                                             (is_image_color_aspect_output_defined) ? Anvil::AttachmentStoreOp::STORE
-                                                                                                        : Anvil::AttachmentStoreOp::DONT_CARE,
-                                                             initial_image_layout,
-                                                             current_output_ptr->image_props.image_layout,
-                                                             false, /* in_may_alias */
-                                                            &rp_image_attachment_id);
-
-                    if (is_image_depth_aspect_input_defined    ||
-                        is_image_depth_aspect_output_defined   ||
-                        is_image_stencil_aspect_input_defined  ||
-                        is_image_stencil_aspect_output_defined)
-                    {
-                        rp_create_info_ptr->add_depth_stencil_attachment(image_create_info_ptr->get_format      (),
-                                                                         image_create_info_ptr->get_sample_count(),
-                                                                         (is_image_depth_aspect_input_defined)    ? Anvil::AttachmentLoadOp::LOAD
-                                                                                                                      : Anvil::AttachmentLoadOp::DONT_CARE,
-                                                                         (is_image_depth_aspect_output_defined)   ? Anvil::AttachmentStoreOp::STORE
-                                                                                                                      : Anvil::AttachmentStoreOp::DONT_CARE,
-                                                                         (is_image_stencil_aspect_input_defined)  ? Anvil::AttachmentLoadOp::LOAD
-                                                                                                                      : Anvil::AttachmentLoadOp::DONT_CARE,
-                                                                         (is_image_stencil_aspect_output_defined) ? Anvil::AttachmentStoreOp::STORE
-                                                                                                                      : Anvil::AttachmentStoreOp::DONT_CARE,
-                                                                         initial_image_layout,
-                                                                         current_output_ptr->image_props.image_layout,
-                                                                         false, /* in_may_alias */
-                                                                        &rp_image_attachment_id);
+                    auto image = current_output_ptr->image_reference_ptr->get_payload().image_ptr;
+                    const auto info = image->get_create_info_ptr();
+                    Anvil::ImageAspectFlags inputs = Anvil::ImageAspectFlagBits::NONE;
+                    Anvil::ImageAspectFlags outputs = Anvil::ImageAspectFlagBits::NONE;
+                    auto initial_layout = current_output_ptr->image_props.image_layout;
+                    for (const auto& io : current_group_node_ptr->input_ptrs) {
+                        if (io->type == OpenGL::NodeIOType::Image && io->image_reference_ptr->get_payload().image_ptr == image) {
+                            inputs |= io->image_props.aspects_touched;
+                            initial_layout = io->image_props.image_layout;
+                        }
                     }
-
+                    for (const auto& io : current_group_node_ptr->output_ptrs) {
+                        if (io->type == OpenGL::NodeIOType::Image && io->image_reference_ptr->get_payload().image_ptr == image)
+                            outputs |= io->image_props.aspects_touched;
+                    }
+                    auto& id = image_attachment_ids[image];
+                    if ((current_output_ptr->image_props.aspects_touched & Anvil::ImageAspectFlagBits::COLOR_BIT) != 0) {
+                        rp_create_info_ptr->add_color_attachment(info->get_format(), info->get_sample_count(),
+                            (inputs & Anvil::ImageAspectFlagBits::COLOR_BIT) != 0 ? Anvil::AttachmentLoadOp::LOAD : Anvil::AttachmentLoadOp::DONT_CARE,
+                            Anvil::AttachmentStoreOp::STORE, initial_layout, current_output_ptr->image_props.image_layout, false, &id);
+                    } else {
+                        rp_create_info_ptr->add_depth_stencil_attachment(info->get_format(), info->get_sample_count(),
+                            (inputs & Anvil::ImageAspectFlagBits::DEPTH_BIT) != 0 ? Anvil::AttachmentLoadOp::LOAD : Anvil::AttachmentLoadOp::DONT_CARE,
+                            Anvil::AttachmentStoreOp::STORE,
+                            (inputs & Anvil::ImageAspectFlagBits::STENCIL_BIT) != 0 ? Anvil::AttachmentLoadOp::LOAD : Anvil::AttachmentLoadOp::DONT_CARE,
+                            Anvil::AttachmentStoreOp::STORE, initial_layout, current_output_ptr->image_props.image_layout, false, &id);
+                    }
                     continue;
                 }
 
@@ -873,7 +900,7 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
 
         /* 2) and 3) */
         for (uint32_t n_graph_node = 0;
-                      n_graph_node < static_cast<uint32_t>(current_group_node_ptr->graph_node_ptrs.size() );
+                      n_graph_node < (current_group_node_ptr->uses_single_subpass ? 1u : static_cast<uint32_t>(current_group_node_ptr->graph_node_ptrs.size()));
                     ++n_graph_node)
         {
             /* Create the subpass. */
@@ -894,7 +921,18 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
             vkgl_assert(subpass_id == n_graph_node);
 
             /* Traverse node outputs. For image attachments, add a corresponding subpass attachment */
-            for (const auto& current_output : current_graph_node_info_ptr->outputs)
+            std::vector<OpenGL::NodeIO> subpass_attachments = current_graph_node_info_ptr->outputs;
+            for (const auto& input : current_graph_node_info_ptr->inputs) {
+                if (input.type != OpenGL::NodeIOType::Swapchain_Image &&
+                    (input.type != OpenGL::NodeIOType::Image || image_attachment_ids.count(input.image_reference_ptr->get_payload().image_ptr) == 0)) continue;
+                bool found = false;
+                for (const auto& output : subpass_attachments)
+                    if (output.type == input.type && (input.type == OpenGL::NodeIOType::Swapchain_Image ||
+                        output.image_reference_ptr->get_payload().image_ptr == input.image_reference_ptr->get_payload().image_ptr)) found = true;
+                if (!found) subpass_attachments.push_back(input);
+            }
+            std::unordered_map<Anvil::Image*, bool> ds_added;
+            for (const auto& current_output : subpass_attachments)
             {
                 switch (current_output.type)
                 {
@@ -914,7 +952,7 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
 
                             rp_create_info_ptr->add_subpass_color_attachment(subpass_id,
                                                                              current_output.image_props.image_layout,
-                                                                             rp_image_attachment_id,
+                                                                             image_attachment_ids.at(current_output.image_reference_ptr->get_payload().image_ptr),
                                                                              current_output.image_props.fs_output_location,
                                                                              nullptr); /* in_opt_attachment_resolve_id_ptr */
                         }
@@ -925,9 +963,11 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
                             vkgl_assert(current_output.image_props.image_layout != Anvil::ImageLayout::UNDEFINED &&
                                         current_output.image_props.image_layout != Anvil::ImageLayout::UNKNOWN);
 
+                            if (ds_added[current_output.image_reference_ptr->get_payload().image_ptr]) continue;
+                            ds_added[current_output.image_reference_ptr->get_payload().image_ptr] = true;
                             rp_create_info_ptr->add_subpass_depth_stencil_attachment(subpass_id,
                                                                                      current_output.image_props.image_layout,
-                                                                                     rp_image_attachment_id);
+                                                                                     image_attachment_ids.at(current_output.image_reference_ptr->get_payload().image_ptr));
                         }
 
                         continue;
@@ -988,7 +1028,7 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
                 const Anvil::SubPassID dst_subpass_id        = static_cast<Anvil::SubPassID>(current_connection.n_dst_graph_node);
                 DependencyData         new_dep;
                 const auto&            src_graph_node_ptr    = current_group_node_ptr->graph_node_ptrs.at    (current_connection.n_src_graph_node);
-                const auto&            src_graph_node_output = dst_graph_node_ptr->get_info_ptr()->outputs.at(current_connection.n_src_graph_node_output);
+                const auto&            src_graph_node_output = src_graph_node_ptr->get_info_ptr()->outputs.at(current_connection.n_src_graph_node_output);
                 const Anvil::SubPassID src_subpass_id        = static_cast<Anvil::SubPassID>(current_connection.n_src_graph_node);
 
                 vkgl_assert(src_graph_node_output.type == dst_graph_node_input.type);
@@ -1008,7 +1048,7 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
                         new_dep.src_access_mask     = src_graph_node_output.image_props.access;
                         new_dep.src_pipeline_stages = src_graph_node_output.image_props.pipeline_stages;
 
-                        continue;
+                        break;
                     }
 
                     case OpenGL::NodeIOType::Swapchain_Image:
@@ -1128,20 +1168,15 @@ bool OpenGL::VKFrameGraph::bake_renderpasses(const std::vector<GroupNodeUniquePt
                     /* Cache the new dep *if* non-zero dst access flags exist . */
                     vkgl_assert(new_input_dep.dst_pipeline_stages != Anvil::PipelineStageFlagBits::NONE);
 
-                    external_to_subpass_deps[n_current_group_node] |= new_input_dep;
+                    external_to_subpass_deps[0] |= new_input_dep;
                 }
             }
 
             /* subpass->external deps */
-            for (const auto& current_connection_data : *in_src_dst_group_node_connections_ptr)
+            const auto outgoing = in_src_dst_group_node_connections_ptr->find(current_group_node_ptr.get());
+            if (outgoing != in_src_dst_group_node_connections_ptr->end())
             {
-                const auto& dst_group_node_data_items_vec = current_connection_data.second;
-                const auto& src_group_node_ptr            = current_connection_data.first;
-
-                if (src_group_node_ptr != current_group_node_ptr.get() )
-                {
-                    continue;
-                }
+                const auto& dst_group_node_data_items_vec = outgoing->second;
 
                 for (const auto& current_connection_data : dst_group_node_data_items_vec)
                 {
@@ -1216,10 +1251,6 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
     auto current_group_node_ptr = GroupNodeUniquePtr(nullptr,
                                                      std::default_delete<GroupNode>() );
     bool result                 = false;
-
-    auto       device_ptr                     = m_backend_ptr->get_device_ptr();
-    const auto device_supports_compute_queues = device_ptr->get_n_compute_queues () > 0;
-    const auto device_supports_dma_queues     = device_ptr->get_n_transfer_queues() > 0;
 
     for (const auto& current_node_ptr : in_node_ptrs)
     {
@@ -1332,29 +1363,18 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
             vkgl_assert(current_group_node_ptr != nullptr);
         }
 
-        /* Next, we need to decide when it is actually sensible to coalesce input nodes into as single group node.
-         * For now, follow the following heuristics:
-         *
-         * 1. If a node AND HW supports DMA queue, make sure to offload the operations there.
-         * 2. If a node AND HW supports compute queue, make sure to use it.
-         * 3. Otherwise, use universal queue.
-         *
-         * In specific, ignore the preferred order reported by nodes. At least for now.
-         *
-         * TODO: Once node reshuffling is introduced, this should actually become performant. For now, I'm expecting
-         *       this logic to create a flurry of command buffers. Oh well.
-         */
-        const Anvil::QueueFamilyType required_queue_family_type = (current_node_supports_dma_queues       && device_supports_dma_queues)     ? Anvil::QueueFamilyType::TRANSFER
-                                                                : (current_node_supports_compute_queues   && device_supports_compute_queues) ? Anvil::QueueFamilyType::COMPUTE
-                                                                : (current_node_supports_universal_queues)                                   ? Anvil::QueueFamilyType::UNIVERSAL
-                                                                                                                                             : Anvil::QueueFamilyType::UNDEFINED;
+        // One graphics queue preserves ordering across flushes and texture uploads.
+        // Image ownership release barriers are not implemented for other queue families.
+        const Anvil::QueueFamilyType required_queue_family_type = current_node_requires_gpu_side_execution
+            ? Anvil::QueueFamilyType::UNIVERSAL : Anvil::QueueFamilyType::UNDEFINED;
 
         vkgl_assert(( current_node_requires_gpu_side_execution && required_queue_family_type != Anvil::QueueFamilyType::UNDEFINED) ||
                     (!current_node_requires_gpu_side_execution && required_queue_family_type == Anvil::QueueFamilyType::UNDEFINED) );
 
-        if (current_group_node_ptr->queue_family == Anvil::QueueFamilyType::UNDEFINED)
+        if (current_group_node_ptr->graph_node_ptrs.empty())
         {
             current_group_node_ptr->queue_family = required_queue_family_type;
+            current_group_node_ptr->uses_renderpass = (current_node_rp_support_scope == RenderpassSupportScope::Required);
         }
         else
         {
@@ -1370,7 +1390,11 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
                         current_node_rp_support_scope == RenderpassSupportScope::Supported);
 
             /* Move to a new group node if necessary */
-            const auto need_new_group_node = queue_fam_mismatch || rp_support_mismatch;
+            const bool share_subpass = current_group_node_ptr->uses_single_subpass &&
+                DrawPassBatch::compatible(describe_draw(current_group_node_ptr->graph_node_ptrs.front()),
+                                          describe_draw(current_node_ptr.get()));
+            const auto need_new_group_node = queue_fam_mismatch || rp_support_mismatch ||
+                (current_group_node_ptr->uses_renderpass && !share_subpass);
 
             if (need_new_group_node)
             {
@@ -1388,6 +1412,9 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
         }
 
         /* This group node can accomodate the new input node. Put it in and merge input node's IOs.. */
+        if (current_group_node_ptr->graph_node_ptrs.empty())
+            current_group_node_ptr->uses_single_subpass = current_group_node_ptr->uses_renderpass &&
+                DrawPassBatch::valid(describe_draw(current_node_ptr.get()));
         current_group_node_ptr->graph_node_ptrs.push_back(current_node_ptr.get() );
 
         for (const auto& current_input : current_node_info_ptr->inputs)
@@ -1402,6 +1429,11 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
                                            false /* is_input */);
         }
     }
+
+    // A flush/finish may end in GPU work without a presentation node to close
+    // the group. Submit that final group too.
+    if (current_group_node_ptr)
+        out_group_nodes_ptr->push_back(std::move(current_group_node_ptr));
 
     /* Now wire up the group nodes, based on IO information exposed by input nodes ..
      *
@@ -1479,9 +1511,10 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
 
                                 /* Also cache the general src->dst node connection. */
                                 {
-                                    auto conn_iterator = std::find((*out_src_dst_group_node_connections_ptr)[src_group_node_ptr].begin(),
-                                                                   (*out_src_dst_group_node_connections_ptr)[src_group_node_ptr].end(),
-                                                                   dst_group_node_ptr);
+                                    auto& connections = (*out_src_dst_group_node_connections_ptr)[src_group_node_ptr];
+                                    auto conn_iterator = connections.end();
+                                    if (!connections.empty() && connections.back().dst_node_ptr == dst_group_node_ptr)
+                                        conn_iterator = connections.end() - 1;
 
                                     if (conn_iterator == (*out_src_dst_group_node_connections_ptr)[src_group_node_ptr].end() )
                                     {
@@ -1533,9 +1566,10 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
 
                                 /* Also cache the general src->dst node connection. */
                                 {
-                                    auto conn_iterator = std::find((*out_src_dst_group_node_connections_ptr)[src_group_node_ptr].begin(),
-                                                                   (*out_src_dst_group_node_connections_ptr)[src_group_node_ptr].end(),
-                                                                   dst_group_node_ptr);
+                                    auto& connections = (*out_src_dst_group_node_connections_ptr)[src_group_node_ptr];
+                                    auto conn_iterator = connections.end();
+                                    if (!connections.empty() && connections.back().dst_node_ptr == dst_group_node_ptr)
+                                        conn_iterator = connections.end() - 1;
 
                                     if (conn_iterator == (*out_src_dst_group_node_connections_ptr)[src_group_node_ptr].end() )
                                     {
@@ -1584,9 +1618,10 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
 
                                 /* Also cache the general src->dst node connection. */
                                 {
-                                    auto conn_iterator = std::find((*out_src_dst_group_node_connections_ptr)[src_group_node_ptr].begin(),
-                                                                   (*out_src_dst_group_node_connections_ptr)[src_group_node_ptr].end(),
-                                                                   dst_group_node_ptr);
+                                    auto& connections = (*out_src_dst_group_node_connections_ptr)[src_group_node_ptr];
+                                    auto conn_iterator = connections.end();
+                                    if (!connections.empty() && connections.back().dst_node_ptr == dst_group_node_ptr)
+                                        conn_iterator = connections.end() - 1;
 
                                     if (conn_iterator == (*out_src_dst_group_node_connections_ptr)[src_group_node_ptr].end() )
                                     {
@@ -1698,6 +1733,10 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
     {
         auto           current_group_node_raw_ptr = out_group_nodes_ptr->at(n_current_group_node).get();
         const uint32_t n_graph_nodes              = static_cast<uint32_t>(current_group_node_raw_ptr->graph_node_ptrs.size() );
+
+        // Attachment reads and writes are ordered by rasterization within subpass zero.
+        // Other resources in a merged draw group are read-only and synchronized before the pass.
+        if (current_group_node_raw_ptr->uses_single_subpass) continue;
 
         typedef struct OutputData
         {
@@ -1835,8 +1874,6 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
 
                     case OpenGL::NodeIOType::Swapchain_Image:
                     {
-                        vkgl_assert(last_swapchain_image_output_data.n_node != n_current_graph_node);
-
                         last_swapchain_image_output_data.n_node   = n_current_graph_node;
                         last_swapchain_image_output_data.n_output = n_output;
 
@@ -1854,9 +1891,7 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
         }
     }
 
-    /* For each group node that uses renderpasses, go through image outputs and calculate union of their
-     * extents. We're going to cache this info and use it for render area later on.
-     */
+    /* Framebuffer dimensions must fit every attachment view, including read-only attachments. */
     for (auto& current_group_node_ptr : *out_group_nodes_ptr)
     {
         if (!current_group_node_ptr->uses_renderpass)
@@ -1868,25 +1903,30 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
         current_group_node_ptr->framebuffer_size[0]  = 0;
         current_group_node_ptr->framebuffer_size[1]  = 0;
 
-        for (const auto& current_output_ptr : current_group_node_ptr->output_ptrs)
-        {
+        auto include_attachment = [&](const NodeIOUniquePtr& current_output_ptr) {
             switch (current_output_ptr->type)
             {
                 case OpenGL::NodeIOType::Buffer:
                 {
                     /* Irrelevant */
-                    continue;
+                    return;
                 }
 
                 case OpenGL::NodeIOType::Image:
                 {
                     auto image_ptr = current_output_ptr->image_reference_ptr->get_payload().image_ptr;
-
-                    current_group_node_ptr->framebuffer_size[0]  = std::max(current_group_node_ptr->framebuffer_size[0],  image_ptr->get_create_info_ptr()->get_base_mip_width () );
-                    current_group_node_ptr->framebuffer_size[1]  = std::max(current_group_node_ptr->framebuffer_size[1],  image_ptr->get_create_info_ptr()->get_base_mip_height() );
-                    current_group_node_ptr->framebuffer_n_layers = std::max(current_group_node_ptr->framebuffer_n_layers, image_ptr->get_create_info_ptr()->get_n_layers() );
-
-                    continue;
+                    const auto layout = current_output_ptr->image_props.image_layout;
+                    if (layout != Anvil::ImageLayout::COLOR_ATTACHMENT_OPTIMAL &&
+                        layout != Anvil::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+                        layout != Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL) return;
+                    const auto level = current_output_ptr->image_props.subresource_range.base_mip_level;
+                    const auto width = std::max(1u, image_ptr->get_create_info_ptr()->get_base_mip_width() >> level);
+                    const auto height = std::max(1u, image_ptr->get_create_info_ptr()->get_base_mip_height() >> level);
+                    auto& size = current_group_node_ptr->framebuffer_size;
+                    size[0] = size[0] == 0 ? width : std::min(size[0], width);
+                    size[1] = size[1] == 0 ? height : std::min(size[1], height);
+                    current_group_node_ptr->framebuffer_n_layers = 1;
+                    return;
                 }
 
                 case OpenGL::NodeIOType::Swapchain_Image:
@@ -1905,7 +1945,9 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
                     vkgl_assert_fail();
                 }
             }
-        }
+        };
+        for (const auto& io : current_group_node_ptr->input_ptrs) include_attachment(io);
+        for (const auto& io : current_group_node_ptr->output_ptrs) include_attachment(io);
     }
 
     result = true;
@@ -2002,17 +2044,29 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
     decltype(m_node_ptrs)                                                                      node_ptrs;
     std::vector<Anvil::SemaphoreUniquePtr>                                                     sem_ptrs;
     Anvil::FenceUniquePtr                                                                      wait_fence_ptr;
+    using Clock = std::chrono::steady_clock;
+    const auto start_time = Clock::now();
+    auto prepass_time = start_time, graph_time = start_time, record_time = start_time, retire_time = start_time;
+    m_profile_submit_count = 0;
+    m_profile_pool_count = 0;
 
     /* Go through active submissions and check if any of the already scheduled ones have already finished executing GPU-side.
      *
      * If so, go ahead and release all related nodes (along with the fence).
      */
     {
+        // glFinish must also drain work submitted by an earlier glFlush/swap.
         for (uint32_t n_submission = 0;
                       n_submission < static_cast<uint32_t>(m_active_submissions.size() );
                     )
         {
             auto& current_submission = m_active_submissions.at(n_submission);
+
+            if (in_block_until_finished) {
+                const auto wait_result = wait_for_graph_fence(device_ptr->get_device_vk(),
+                    current_submission.fence_ptr->get_fence_ptr());
+                vkgl_assert(wait_result == VK_SUCCESS);
+            }
 
             if (current_submission.fence_ptr->is_set() )
             {
@@ -2030,6 +2084,7 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
         }
     }
 
+    retire_time = Clock::now();
     /* Cache node data, so that apps can continue rendering subsequent frames while we do the GL->VK conversion */
     {
         std::lock_guard<std::mutex> node_lock(m_general_mutex);
@@ -2042,29 +2097,7 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
         node_ptrs = std::move(m_node_ptrs);
     }
 
-    /* NOTE: This is an extremely simplified PoC implementation. Once more complex examples are proven to work
-     *       and a better understanding of actual architectural requirements is made, this code is expected
-     *       to be rewritten (possibly many times).
-     *
-     *       Things which are already planned to be taken into account:
-     *
-     *       - Command buffer reuse.
-     *       - Multi-threading                              (CPU prepasses should be executed as thread pool jobs, layout/pipeline objects
-     *                                                       should be created using multiple threads, etc.)
-     *       - Node reshuffling+clustering                  (as an example, transfer operations touching the same image should be clustered
-     *                                                       and submitted to a sDMA queue if only feasible).
-     *       - Switch from STL to something more performant
-     *
-     *       For now, the goal is to get to a point where simple example apps work. This will give us a starting point,
-     *       where we can compare performance of different architectures.
-     *
-     * TODO: This function should not block backend's main thread. The reason is there's technically no reason to block
-     *       GL API calls to keep coming in into the backend layer while we convert accumulated nodes into an actual stream
-     *       of VK commands. Instead, we should - at the very least - move this work chunk to one of the backend's worker threads
-     *       and ensure subsequent executions are not scheduled for GPU execution BEFORE this execute() call finishes (mind the wait-after-signal
-     *       requirement in core VK!). However, doing so paves way for very subtle yet disastrous errors related to multithreading, so
-     *       this work needs to be postponed after we have a functional prototype of the frame graph available.
-     */
+    // Graph executions are serialized to preserve GL command order and resource state.
 
     /* 0. If NO swapchain is acquired at any point in the graph and any of the scheduled nodes claims it needs one, prepend
      *    the node with acquire node.
@@ -2086,7 +2119,7 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
 
         goto end;
     }
-
+    prepass_time = Clock::now();
     /* 2. Determine which nodes can be squashed into a single command buffer.
      *
      *    First input occurence for each unique buffer range / image subresource should be exposed as an input of the group node.
@@ -2102,7 +2135,6 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
 
         goto end;
     }
-
     /* 3. Determine what barriers should be injected & when. */
     if (!bake_barriers(group_node_ptrs) )
     {
@@ -2110,7 +2142,6 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
 
         goto end;
     }
-
     /* 4. Bake renderpasses for any group nodes that need them. */
     if (!bake_renderpasses(group_node_ptrs,
                           &group_node_connections) )
@@ -2119,7 +2150,6 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
 
         goto end;
     }
-
     /* 5. Ditto for framebuffers. */
     if (!bake_framebuffers(group_node_ptrs) )
     {
@@ -2127,7 +2157,7 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
 
         goto end;
     }
-
+    graph_time = Clock::now();
     /* 6. Record command buffers for group nodes. */
     if (!record_command_buffers(group_node_ptrs,
                                 group_node_connections,
@@ -2138,7 +2168,7 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
 
         goto end;
     }
-
+    record_time = Clock::now();
     /* 7. Schedule command buffer submissions. */
     {
         auto fence_create_info_ptr = Anvil::FenceCreateInfo::create(device_ptr,
@@ -2156,19 +2186,44 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
 
         goto end;
     }
+    if ((++m_profile_execution_count % 120) == 1 ||
+        std::chrono::duration<double, std::milli>(Clock::now() - start_time).count() >= 100) {
+        const auto ms = [](Clock::time_point a, Clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        size_t draws = 0, passes = 0;
+        for (const auto& group : group_node_ptrs) {
+            passes += group->uses_renderpass;
+            for (const auto node : group->graph_node_ptrs) draws += node->get_type() == FrameGraphNodeType::Draw;
+        }
+        fprintf(stderr, "[VKGL perf] nodes=%zu groups=%zu submits=%u semaphores=%zu descriptor_pools=%u retire_ms=%.2f prepass_ms=%.2f graph_ms=%.2f record_ms=%.2f submit_ms=%.2f draws=%zu passes=%zu\n",
+            node_ptrs.size(), group_node_ptrs.size(), m_profile_submit_count, sem_ptrs.size(), m_profile_pool_count,
+            ms(start_time, retire_time), ms(retire_time, prepass_time), ms(prepass_time, graph_time), ms(graph_time, record_time), ms(record_time, Clock::now()), draws, passes);
+    }
+    // Acquisition may belong to an earlier flush, or outlive this execution if
+    // the app has not swapped yet. Release it with the submission that presents
+    // the image, after its GPU work completes.
+    if (m_acquired_swapchain_reference_ptr)
+    {
+        for (auto& node : node_ptrs)
+        {
+            if (node && node->get_type() == FrameGraphNodeType::Acquire_Swapchain_Image)
+                m_acquired_swapchain_node_ptr = std::move(node);
+        }
+    }
+    else if (m_acquired_swapchain_node_ptr)
+    {
+        node_ptrs.push_back(std::move(m_acquired_swapchain_node_ptr));
+    }
 
     /* 8. If this was requested, wait for the GPU-side operations to finish before leaving. */
     if (in_block_until_finished)
     {
-        VkResult result_vk = Anvil::Vulkan::vkWaitForFences(device_ptr->get_device_vk(),
-                                                            1, /* fenceCount */
-                                                            wait_fence_ptr->get_fence_ptr(),
-                                                            VK_TRUE,
-                                                            UINT64_MAX);
+        VkResult result_vk = wait_for_graph_fence(device_ptr->get_device_vk(), wait_fence_ptr->get_fence_ptr());
 
         vkgl_assert(result_vk == VK_SUCCESS);
 
-        in_opt_fence_ptr->signal();
+        if (in_opt_fence_ptr) in_opt_fence_ptr->signal();
     }
     else
     {
@@ -2191,10 +2246,78 @@ end:
     node_ptrs.clear             ();
 }
 
+Anvil::DescriptorSetGroupUniquePtr OpenGL::VKFrameGraph::allocate_descriptor_set_group(const Anvil::DescriptorSetGroup* in_template)
+{
+    auto& chunk = m_descriptor_pool_chunks[in_template];
+    if (!chunk.remaining) {
+        chunk.pool = in_template->create_pool(128);
+        if (!chunk.pool) return nullptr;
+        ++m_profile_pool_count;
+        chunk.remaining = 128;
+    }
+    --chunk.remaining;
+    return Anvil::DescriptorSetGroup::create(in_template, chunk.pool);
+}
+
 bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNodeUniquePtr>& in_node_ptrs)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
+
+    std::vector<std::pair<VKNodes::ImageUpload*, size_t>> uploads;
+    std::vector<uint8_t> upload_bytes;
+    for (const auto& node : in_node_ptrs) {
+        if (node->get_type() != FrameGraphNodeType::Image_Upload) continue;
+        auto* upload = static_cast<VKNodes::ImageUpload*>(node.get());
+        const auto& bytes = upload->get_upload_bytes();
+        if (bytes.empty()) continue;
+        // Copies require offsets divisible by four and by the uncompressed texel size (1..4).
+        const size_t offset = (upload_bytes.size() + 11) / 12 * 12;
+        if (bytes.size() > upload_bytes.max_size() - offset) return false;
+        upload_bytes.resize(offset + bytes.size());
+        memcpy(upload_bytes.data() + offset, bytes.data(), bytes.size());
+        uploads.emplace_back(upload, offset);
+    }
+    if (!uploads.empty()) {
+        auto info = Anvil::BufferCreateInfo::create_alloc(m_backend_ptr->get_device_ptr(), upload_bytes.size(),
+            Anvil::QueueFamilyFlagBits::GRAPHICS_BIT, Anvil::SharingMode::EXCLUSIVE,
+            Anvil::BufferCreateFlagBits::NONE, Anvil::BufferUsageFlagBits::TRANSFER_SRC_BIT,
+            Anvil::MemoryFeatureFlagBits::HOST_COHERENT_BIT | Anvil::MemoryFeatureFlagBits::MAPPABLE_BIT);
+        auto buffer = std::shared_ptr<Anvil::Buffer>(Anvil::Buffer::create(std::move(info)).release());
+        if (!buffer || !buffer->write(0, upload_bytes.size(), upload_bytes.data())) return false;
+        // Nodes retain the allocation through fence retirement; upload and draw order is unchanged.
+        for (const auto& upload : uploads) upload.first->set_staging(buffer, upload.second);
+    }
+
+    std::vector<std::shared_ptr<OpenGL::UniformBufferSnapshot>> pending;
+    std::unordered_set<OpenGL::UniformBufferSnapshot*> seen;
+    std::vector<uint8_t> uniform_bytes;
+    const size_t alignment = std::max<size_t>(1, m_backend_ptr->get_device_ptr()->get_physical_device_properties()
+        .core_vk1_0_properties_ptr->limits.min_uniform_buffer_offset_alignment);
+    for (const auto& node : in_node_ptrs) {
+        if (node->get_type() != FrameGraphNodeType::Draw) continue;
+        const OpenGL::ContextState* state = nullptr;
+        const OpenGL::GLContextStateBindingReferences* bindings = nullptr;
+        node->get_gl_context_state(&state, &bindings);
+        for (const auto& resource : bindings->uniform_snapshots)
+            for (const auto& snapshot : resource) {
+                if (!snapshot || snapshot->buffer || !seen.insert(snapshot.get()).second) continue;
+                const size_t offset = (uniform_bytes.size() + alignment - 1) / alignment * alignment;
+                snapshot->offset = offset;
+                uniform_bytes.resize(offset + snapshot->bytes.size());
+                memcpy(uniform_bytes.data() + offset, snapshot->bytes.data(), snapshot->bytes.size());
+                pending.push_back(snapshot);
+            }
+    }
+    if (!pending.empty()) {
+        auto info = Anvil::BufferCreateInfo::create_alloc(m_backend_ptr->get_device_ptr(), uniform_bytes.size(),
+            Anvil::QueueFamilyFlagBits::GRAPHICS_BIT, Anvil::SharingMode::EXCLUSIVE,
+            Anvil::BufferCreateFlagBits::NONE, Anvil::BufferUsageFlagBits::UNIFORM_BUFFER_BIT,
+            Anvil::MemoryFeatureFlagBits::HOST_COHERENT_BIT | Anvil::MemoryFeatureFlagBits::MAPPABLE_BIT);
+        auto buffer = std::shared_ptr<Anvil::Buffer>(Anvil::Buffer::create(std::move(info)).release());
+        if (!buffer || !buffer->write(0, uniform_bytes.size(), uniform_bytes.data())) return false;
+        for (const auto& snapshot : pending) snapshot->buffer = buffer;
+    }
+    m_descriptor_pool_chunks.clear();
     for (auto& current_node_ptr : in_node_ptrs)
     {
         if (current_node_ptr->requires_cpu_prepass() )
@@ -2203,6 +2326,8 @@ bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNod
         }
     }
 
+    // Draws retain shared pools until their submission fence completes.
+    m_descriptor_pool_chunks.clear();
     return true;
 }
 
@@ -2592,9 +2717,19 @@ void OpenGL::VKFrameGraph::on_buffer_deleted(Anvil::Buffer* in_buffer_ptr)
 
 void OpenGL::VKFrameGraph::on_image_deleted(Anvil::Image* in_image_ptr)
 {
-    FUN_ENTRY(DEBUG_DEPTH);
-    
-    vkgl_not_implemented();
+    std::lock_guard<std::mutex> lock(m_general_mutex);
+    m_image_data.erase(in_image_ptr);
+}
+
+void OpenGL::VKFrameGraph::register_image(const std::shared_ptr<Anvil::Image>& image)
+{
+    std::lock_guard<std::mutex> lock(m_general_mutex);
+    // Raw addresses may be reused after a texture is deleted. Drop the old layout.
+    for (auto it = m_image_data.begin(); it != m_image_data.end();)
+        if (it->second.owner.expired()) it = m_image_data.erase(it); else ++it;
+    auto& info = m_image_data[image.get()];
+    info = ImageInfo();
+    info.owner = image;
 }
 
 void OpenGL::VKFrameGraph::on_swapchain_recreated()
@@ -2605,6 +2740,17 @@ void OpenGL::VKFrameGraph::on_swapchain_recreated()
     {
         vkgl_assert_fail();
     }
+}
+
+void OpenGL::VKFrameGraph::release_swapchain_image()
+{
+    // The caller has finished all scheduled work before destroying the surface.
+    std::lock_guard<std::mutex> lock(m_execute_mutex);
+    m_acquired_swapchain_image_index = UINT32_MAX;
+    m_acquired_swapchain_reference_ptr = nullptr;
+    m_swapchain_acquire_sem_ptr = nullptr;
+    m_swapchain_acquire_wait_pending = false;
+    m_acquired_swapchain_node_ptr.reset();
 }
 
 void OpenGL::VKFrameGraph::process_buffer_node_input(std::vector<Anvil::BufferBarrier>&                inout_pre_buffer_barriers,
@@ -2629,8 +2775,9 @@ void OpenGL::VKFrameGraph::process_buffer_node_input(std::vector<Anvil::BufferBa
         const auto dst_queue_family_index = in_opt_queue_ptr->get_queue_family_index();
         const auto src_queue_family_index = (current_buffer_props.owning_queue_family_index == UINT32_MAX) ? dst_queue_family_index
                                                                                                            : current_buffer_props.owning_queue_family_index;
-        auto       src_access_mask        = in_access_mask;
+        auto       src_access_mask        = in_access_mask | current_buffer_props.access;
         const auto dst_access_mask        = in_input_ptr->buffer_props.access;
+        inout_src_pipeline_stages |= current_buffer_props.stages;
 
         if (src_access_mask == Anvil::AccessFlagBits::NONE)
         {
@@ -2668,6 +2815,8 @@ void OpenGL::VKFrameGraph::process_buffer_node_input(std::vector<Anvil::BufferBa
         {
             current_buffer_props.owning_queue_family_index = in_opt_queue_ptr->get_queue_family_index();
         }
+        current_buffer_props.access = dst_access_mask;
+        current_buffer_props.stages = in_input_ptr->buffer_props.pipeline_stages;
     }
 }
 
@@ -2683,6 +2832,7 @@ void OpenGL::VKFrameGraph::process_image_node_input(std::vector<Anvil::ImageBarr
     /* TODO: In case of renderpass group nodes, layout transitions incurred by barriers generated by this function should actually be moved over
      *       to renderpasses.
      */
+    std::lock_guard<std::mutex> image_lock(m_general_mutex);
     auto image_ptr = in_input_ptr->image_reference_ptr->get_payload().image_ptr;
 
     if (m_image_data.find(image_ptr) == m_image_data.end() )
@@ -2699,8 +2849,15 @@ void OpenGL::VKFrameGraph::process_image_node_input(std::vector<Anvil::ImageBarr
     const bool queue_fams_match              = (in_opt_queue_ptr != nullptr) ? (in_opt_queue_ptr->get_queue_family_index() == current_image_props.owning_queue_family_index)
                                                                              : true; //< presentation engine does not require ownership transfer prior to presenting.
 
-    if (!image_layouts_match ||
-        !queue_fams_match)
+    // A previous barrier already made shader reads visible to these stages.
+    if (image_layouts_match && queue_fams_match &&
+        current_image_props.access == Anvil::AccessFlagBits::SHADER_READ_BIT &&
+        in_input_ptr->image_props.access == Anvil::AccessFlagBits::SHADER_READ_BIT &&
+        (current_image_props.stages & in_input_ptr->image_props.pipeline_stages) == in_input_ptr->image_props.pipeline_stages)
+        return;
+
+    if (!image_layouts_match || !queue_fams_match ||
+        current_image_props.access != Anvil::AccessFlagBits::NONE || in_access_masks != Anvil::AccessFlagBits::NONE)
     {
         /* NOTE: current_image_props.owning_queue_family_index may be UINT32_MAX if the swapchain image has never been used. In this case, we acquire ownership
          *       of the image by specifying the same dst & src queue fam in the image barrier.
@@ -2718,16 +2875,17 @@ void OpenGL::VKFrameGraph::process_image_node_input(std::vector<Anvil::ImageBarr
             const bool layouts_match      = image_layouts_match;
 
             if ((image_ptr != nullptr) &&
-                (!layouts_match        ||
-                 !queue_fams_match) )
+                (!layouts_match || !queue_fams_match || current_image_props.access != Anvil::AccessFlagBits::NONE ||
+                 in_access_masks != Anvil::AccessFlagBits::NONE))
             {
                 const auto old_layout          = src_image_layout;
                 const auto new_layout          = dst_image_layout;
-                auto       src_access_mask     = in_access_masks;
+                auto       src_access_mask     = in_access_masks | current_image_props.access;
+                inout_src_pipeline_stages |= current_image_props.stages;
                 const auto dst_access_mask     = in_input_ptr->image_props.access;
-                auto       subresource_range   = in_input_ptr->image_props.subresource_range;
+                auto       subresource_range   = image_ptr->get_subresource_range();
 
-                vkgl_assert(subresource_range.aspect_mask == in_input_ptr->image_props.aspects_touched);
+
                 vkgl_assert(((subresource_range.aspect_mask & Anvil::ImageAspectFlagBits::COLOR_BIT) != 0) == image_ptr->has_aspects(Anvil::ImageAspectFlagBits::COLOR_BIT) );
                 vkgl_assert(((subresource_range.aspect_mask & Anvil::ImageAspectFlagBits::DEPTH_BIT) != 0) == image_ptr->has_aspects(Anvil::ImageAspectFlagBits::DEPTH_BIT) 	||
                 			((subresource_range.aspect_mask & Anvil::ImageAspectFlagBits::STENCIL_BIT) != 0) == image_ptr->has_aspects(Anvil::ImageAspectFlagBits::STENCIL_BIT) );
@@ -2770,6 +2928,8 @@ void OpenGL::VKFrameGraph::process_image_node_input(std::vector<Anvil::ImageBarr
         	vkgl_assert_fail();
         }
     }
+    current_image_props.access = in_input_ptr->image_props.access;
+    current_image_props.stages = in_input_ptr->image_props.pipeline_stages;
 }
 
 void OpenGL::VKFrameGraph::process_swapchain_image_node_input(std::vector<Anvil::ImageBarrier>& inout_image_barriers,
@@ -2802,7 +2962,10 @@ void OpenGL::VKFrameGraph::process_swapchain_image_node_input(std::vector<Anvil:
 
     if (!color_image_layouts_match ||
         !ds_image_layouts_match    ||
-        !queue_fams_match)
+        !queue_fams_match || current_swapchain_image_props.color_access != Anvil::AccessFlagBits::NONE ||
+        current_swapchain_image_props.ds_access != Anvil::AccessFlagBits::NONE ||
+        in_access_mask_for_color_aspect != Anvil::AccessFlagBits::NONE ||
+        in_access_mask_for_ds_aspects != Anvil::AccessFlagBits::NONE)
     {
         /* NOTE: current_swapchain_image_props.owning_queue_family_index may be UINT32_MAX if the swapchain image has never been used. In this case, we acquire ownership
          *       of the image by specifying the same dst & src queue fam in the image barrier.
@@ -2836,9 +2999,13 @@ void OpenGL::VKFrameGraph::process_swapchain_image_node_input(std::vector<Anvil:
                 continue;
             }
 
+            const auto previous_access = is_color_iteration ? current_swapchain_image_props.color_access
+                                                            : current_swapchain_image_props.ds_access;
+            const auto connected_access = is_color_iteration ? in_access_mask_for_color_aspect
+                                                             : in_access_mask_for_ds_aspects;
             if ((image_ptr != nullptr) &&
-                (!layouts_match        ||
-                 !queue_fams_match) )
+                (!layouts_match || !queue_fams_match || previous_access != Anvil::AccessFlagBits::NONE ||
+                 connected_access != Anvil::AccessFlagBits::NONE))
             {
                 const auto old_layout          = (is_color_iteration) ? src_color_image_layout
                                                                       : src_ds_image_layout;
@@ -2846,7 +3013,11 @@ void OpenGL::VKFrameGraph::process_swapchain_image_node_input(std::vector<Anvil:
                                                                       : dst_ds_image_layout;
                 auto       src_access_mask     = (is_color_iteration) ? in_access_mask_for_color_aspect
                                                                       : in_access_mask_for_ds_aspects;
-                const auto dst_access_mask     = in_input_ptr->swapchain_image_props.access;
+                src_access_mask |= is_color_iteration ? current_swapchain_image_props.color_access : current_swapchain_image_props.ds_access;
+                inout_src_pipeline_stages |= is_color_iteration ? current_swapchain_image_props.color_stages : current_swapchain_image_props.ds_stages;
+                Anvil::AccessFlags color_access, ds_access;
+                split_access_mask_to_color_and_ds_access_masks(in_input_ptr->swapchain_image_props.access, &color_access, &ds_access);
+                const auto dst_access_mask = is_color_iteration ? color_access : ds_access;
                 auto       subresource_range   = image_ptr->get_subresource_range();
 
                 if (src_access_mask == Anvil::AccessFlagBits::NONE)
@@ -2888,6 +3059,17 @@ void OpenGL::VKFrameGraph::process_swapchain_image_node_input(std::vector<Anvil:
             }
         }
     }
+    Anvil::AccessFlags color_access, ds_access;
+    split_access_mask_to_color_and_ds_access_masks(in_input_ptr->swapchain_image_props.access, &color_access, &ds_access);
+    if ((in_input_ptr->swapchain_image_props.aspects_touched & Anvil::ImageAspectFlagBits::COLOR_BIT) != 0) {
+        current_swapchain_image_props.color_access = color_access;
+        current_swapchain_image_props.color_stages = in_input_ptr->swapchain_image_props.pipeline_stages;
+    }
+    if ((in_input_ptr->swapchain_image_props.aspects_touched & (Anvil::ImageAspectFlagBits::DEPTH_BIT | Anvil::ImageAspectFlagBits::STENCIL_BIT)) != 0) {
+        current_swapchain_image_props.ds_access = ds_access;
+        current_swapchain_image_props.ds_stages = in_input_ptr->swapchain_image_props.pipeline_stages;
+    }
+
 }
 
 bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUniquePtr>&                                                            in_group_nodes_ptr,
@@ -2903,6 +3085,9 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
     vkgl_assert(out_cmd_buffer_submissions_ptr         != nullptr);
     vkgl_assert(out_cmd_buffer_submissions_ptr->size() == 0);
 
+    Anvil::PrimaryCommandBufferUniquePtr cmd_buffer_ptr;
+    CommandBufferSubmissionUniquePtr current_submission_ptr(nullptr, std::default_delete<CommandBufferSubmission>());
+
     for (uint32_t n_current_group_node = 0;
                   n_current_group_node < in_group_nodes_ptr.size();
                 ++n_current_group_node)
@@ -2911,18 +3096,15 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
          *       command buffers in a way which would allow for their reuse across frames.
          **/
 
-        /* TODO: Leverage secondary command buffer wherever feasible (ie. where chances of cross-frame reuse are substantial). */
-        Anvil::PrimaryCommandBufferUniquePtr cmd_buffer_ptr;
         const auto&                          current_group_node_ptr = in_group_nodes_ptr.at(n_current_group_node);
-        CommandBufferSubmissionUniquePtr     current_submission_ptr = CommandBufferSubmissionUniquePtr(nullptr,
-                                                                                                       std::default_delete<CommandBufferSubmission>() );
 
         m_active_group_node_ptr            = current_group_node_ptr.get();
         m_current_cmd_buffer_dynamic_state = CommandBufferDynamicState();
 
         /* 1. Create a new cmd buffer submission */
         {
-            current_submission_ptr.reset(new CommandBufferSubmission(current_group_node_ptr.get() ));
+            if (!current_submission_ptr)
+                current_submission_ptr.reset(new CommandBufferSubmission(current_group_node_ptr.get()));
             vkgl_assert(current_submission_ptr != nullptr);
 
             current_group_node_ptr->parent_submission_ptr = current_submission_ptr.get();
@@ -2932,7 +3114,7 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
          *
          * NOTE/TODO: This assumes we're NOT going to record 2nd-level cmd buffers. That's true FOR NOW, and will change in the future.
          */
-        if (current_group_node_ptr->queue_family != Anvil::QueueFamilyType::UNDEFINED)
+        if (current_group_node_ptr->queue_family != Anvil::QueueFamilyType::UNDEFINED && !cmd_buffer_ptr)
         {
             auto cmd_pool_ptr = device_ptr->get_command_pool_for_queue_family_index(current_submission_ptr->parent_group_node_ptr->queue_ptr->get_queue_family_index() );
 
@@ -2955,6 +3137,13 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
         {
             const auto&               current_input_ptr = current_group_node_ptr->input_ptrs.at(n_current_input);
             Anvil::PipelineStageFlags wait_dst_stages   = Anvil::PipelineStageFlagBits::NONE;
+
+            // Consume acquisition once at the first image use, including across flushes.
+            if (current_input_ptr->type == NodeIOType::Swapchain_Image && m_swapchain_acquire_wait_pending) {
+                current_submission_ptr->wait_semaphore_ptrs.push_back(m_swapchain_acquire_sem_ptr);
+                current_submission_ptr->wait_dst_stage_masks.push_back(Anvil::PipelineStageFlagBits::ALL_COMMANDS_BIT);
+                m_swapchain_acquire_wait_pending = false;
+            }
 
             switch (current_input_ptr->type)
             {
@@ -3070,7 +3259,7 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
                 const auto& current_node_ptr          = current_group_node_ptr->graph_node_ptrs.at              (n_current_node);
 
                 m_active_graph_node_ptr = current_node_ptr;
-                m_active_subpass_id     = static_cast<Anvil::SubPassID>(n_current_node);
+                m_active_subpass_id     = current_group_node_ptr->uses_single_subpass ? 0 : static_cast<Anvil::SubPassID>(n_current_node);
 
                 if (current_node_pre_barriers.buffer_barriers.size() > 0 ||
                     current_node_pre_barriers.image_barriers.size () > 0)
@@ -3086,7 +3275,7 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
                                                             (current_node_pre_barriers.image_barriers.size() > 0)  ? &current_node_pre_barriers.image_barriers.at(0) : nullptr);
                 }
 
-                /* NOTE/TODO: 01 or 10 is fine, but 00 or 11 means bad stuff (dummy submission - wtf? not sure if cpu+gpu execution is handled correctly - need to verify?) */
+                // Prepass-only acquisition nodes require neither command recording nor CPU submission.
                 vkgl_assert(current_node_ptr->requires_gpu_side_execution() != current_node_ptr->requires_cpu_side_execution() ||
                             current_node_ptr->requires_cpu_prepass       () );
 
@@ -3107,7 +3296,7 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
                 }
 
                 /* If there's an active renderpass, move to the next subpass, unless this is the last graph node. */
-                if (current_group_node_ptr->uses_renderpass                                                                         &&
+                if (current_group_node_ptr->uses_renderpass && !current_group_node_ptr->uses_single_subpass                          &&
                     n_current_node + 1                      != static_cast<uint32_t>(current_group_node_ptr->graph_node_ptrs.size() ))
                 {
                     cmd_buffer_ptr->record_next_subpass(Anvil::SubpassContents::INLINE);
@@ -3143,6 +3332,20 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
         }
 
         /* 5. Stash the submission and move on. */
+        // Keep consecutive GPU passes and their external barriers in one command buffer.
+        bool continue_recording = false;
+        if (cmd_buffer_ptr && !current_group_node_ptr->needs_post_submission_cpu_execution &&
+            n_current_group_node + 1 < in_group_nodes_ptr.size()) {
+            const auto& next = in_group_nodes_ptr[n_current_group_node + 1];
+            continue_recording = next->queue_family != Anvil::QueueFamilyType::UNDEFINED &&
+                next->queue_ptr == current_group_node_ptr->queue_ptr;
+            for (const auto node : next->graph_node_ptrs)
+                continue_recording &= !node->requires_cpu_side_execution();
+        }
+        if (continue_recording) {
+            m_active_group_node_ptr = nullptr;
+            continue;
+        }
         if (current_group_node_ptr->queue_family != Anvil::QueueFamilyType::UNDEFINED)
         {
             if (!cmd_buffer_ptr->stop_recording() )
@@ -3153,8 +3356,10 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
             }
         }
 
-        current_submission_ptr->command_buffers_ptr.push_back      (cmd_buffer_ptr.get() );
-        current_submission_ptr->command_buffers_owned_ptr.push_back(std::move(cmd_buffer_ptr) );
+        if (cmd_buffer_ptr) {
+            current_submission_ptr->command_buffers_ptr.push_back(cmd_buffer_ptr.get());
+            current_submission_ptr->command_buffers_owned_ptr.push_back(std::move(cmd_buffer_ptr));
+        }
 
         out_cmd_buffer_submissions_ptr->push_back(
             std::move(current_submission_ptr)
@@ -3165,7 +3370,7 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
 
     /* 6. Determine wait and signal semaphores that need to be used for the submission */
     {
-        /* NOTE: Each command buffer submission owns exactly one group node. */
+        // Groups recorded together refer to the same submission and retain their own resource barriers.
         for (auto& current_connection : in_src_dst_group_node_connections)
         {
             auto        src_group_node_ptr         = current_connection.first;
@@ -3173,6 +3378,15 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
 
             for (auto& current_connection_data : dst_group_node_connections)
             {
+                const auto dst = current_connection_data.dst_node_ptr;
+                // Prepass producers expose completion through the acquisition semaphore.
+                if (src_group_node_ptr->parent_submission_ptr->command_buffers_ptr.empty() &&
+                    !src_group_node_ptr->needs_post_submission_cpu_execution) continue;
+                // Pipeline barriers cover dependencies between GPU commands on the same queue.
+                if (!src_group_node_ptr->needs_post_submission_cpu_execution &&
+                    !dst->needs_post_submission_cpu_execution && src_group_node_ptr->queue_ptr == dst->queue_ptr)
+                    continue;
+
                 auto                      sem_create_info_ptr = Anvil::SemaphoreCreateInfo::create(device_ptr);
                 Anvil::SemaphoreUniquePtr sem_ptr             = Anvil::Semaphore::create          (std::move(sem_create_info_ptr) );
 
@@ -3332,6 +3546,7 @@ void OpenGL::VKFrameGraph::set_swapchain_image_acquired_sem(Anvil::Semaphore* in
     }
 
     m_swapchain_acquire_sem_ptr = in_sem_ptr;
+    m_swapchain_acquire_wait_pending = (in_sem_ptr != nullptr);
 }
 
 void OpenGL::VKFrameGraph::split_access_mask_to_color_and_ds_access_masks(const Anvil::AccessFlags& in_access_mask,
@@ -3385,6 +3600,31 @@ bool OpenGL::VKFrameGraph::submit_command_buffers(const std::vector<CommandBuffe
         const auto&               current_submission_ptr = in_cmd_buffer_submissions_ptr.at(n_submission);
         const bool                is_last_submission     = ((n_submission + 1) == n_submissions);
 
+        if (!current_submission_ptr->command_buffers_ptr.empty() &&
+            !current_submission_ptr->parent_group_node_ptr->needs_post_submission_cpu_execution)
+        {
+            const auto batch_end = SubmissionBatch::end(n_submission, n_submissions, [&](size_t index) {
+                const auto& item = in_cmd_buffer_submissions_ptr[index];
+                return SubmissionBatch::Shape{item->parent_group_node_ptr->queue_ptr,
+                    !item->command_buffers_ptr.empty(), item->parent_group_node_ptr->needs_post_submission_cpu_execution,
+                    !item->wait_semaphore_ptrs.empty(), !item->signal_semaphore_ptrs.empty()};
+            });
+            std::vector<Anvil::CommandBufferBase*> commands;
+            commands.reserve(batch_end - n_submission);
+            for (size_t index = n_submission; index < batch_end; ++index)
+                commands.insert(commands.end(), in_cmd_buffer_submissions_ptr[index]->command_buffers_ptr.begin(),
+                    in_cmd_buffer_submissions_ptr[index]->command_buffers_ptr.end());
+            const auto& last = in_cmd_buffer_submissions_ptr[batch_end - 1];
+            auto info = Anvil::SubmitInfo::create(static_cast<uint32_t>(commands.size()), commands.data(),
+                static_cast<uint32_t>(last->signal_semaphore_ptrs.size()), last->signal_semaphore_ptrs.data(),
+                static_cast<uint32_t>(current_submission_ptr->wait_semaphore_ptrs.size()), current_submission_ptr->wait_semaphore_ptrs.data(),
+                current_submission_ptr->wait_dst_stage_masks.data(), false, batch_end == n_submissions ? in_opt_wait_fence_ptr : nullptr);
+            if (!current_submission_ptr->parent_group_node_ptr->queue_ptr->submit(info)) return false;
+            ++m_profile_submit_count;
+            n_submission = static_cast<uint32_t>(batch_end - 1);
+            continue;
+        }
+
         if (current_submission_ptr->command_buffers_ptr.size() != 0)
         {
             vkgl_assert(current_submission_ptr->parent_group_node_ptr->queue_ptr != nullptr);
@@ -3412,9 +3652,10 @@ bool OpenGL::VKFrameGraph::submit_command_buffers(const std::vector<CommandBuffe
                                                                           (current_submission_ptr->wait_semaphore_ptrs.size() > 0)   ? &current_submission_ptr->wait_semaphore_ptrs.at (0) : nullptr,
                                                                           (current_submission_ptr->wait_semaphore_ptrs.size() > 0)   ? &current_submission_ptr->wait_dst_stage_masks.at(0) : nullptr,
                                                                           false, /* in_should_block */
-                                                                          (is_last_submission) ? in_opt_wait_fence_ptr : nullptr);
+                                                                          nullptr);
 
-                current_submission_ptr->parent_group_node_ptr->queue_ptr->submit(submit_info);
+                if (!current_submission_ptr->parent_group_node_ptr->queue_ptr->submit(submit_info)) return false;
+                ++m_profile_submit_count;
             }
             else
             {
@@ -3428,7 +3669,8 @@ bool OpenGL::VKFrameGraph::submit_command_buffers(const std::vector<CommandBuffe
                                                                           false, /* in_should_block */
                                                                           (is_last_submission) ? in_opt_wait_fence_ptr : nullptr);
 
-                current_submission_ptr->parent_group_node_ptr->queue_ptr->submit(submit_info);
+                if (!current_submission_ptr->parent_group_node_ptr->queue_ptr->submit(submit_info)) return false;
+                ++m_profile_submit_count;
             }
         }
 
@@ -3484,7 +3726,6 @@ bool OpenGL::VKFrameGraph::submit_command_buffers(const std::vector<CommandBuffe
                  */
                 vkgl_not_implemented();
             }
-
             cpu_graph_node_ptr->execute_cpu_side(this);
 
             if (should_update_internal_wait_sem_list)
@@ -3499,6 +3740,19 @@ bool OpenGL::VKFrameGraph::submit_command_buffers(const std::vector<CommandBuffe
         }
     }
 
+    // A final CPU presentation node does not submit a command buffer. Attach the
+    // completion fence to a queue marker after presentation in that case.
+    if (in_opt_wait_fence_ptr && n_submissions &&
+        (in_cmd_buffer_submissions_ptr.back()->command_buffers_ptr.empty() ||
+         in_cmd_buffer_submissions_ptr.back()->parent_group_node_ptr->needs_post_submission_cpu_execution))
+    {
+        auto marker = Anvil::SubmitInfo::create(static_cast<Anvil::CommandBufferBase*>(nullptr),
+                                               0, nullptr, 0, nullptr, nullptr, false,
+                                               in_opt_wait_fence_ptr);
+        auto queue = m_present_queue_ptr ? m_present_queue_ptr : m_backend_ptr->get_device_ptr()->get_universal_queue(0);
+        if (!queue->submit(marker)) return false;
+        ++m_profile_submit_count;
+    }
     result = true;
 end:
     return result;

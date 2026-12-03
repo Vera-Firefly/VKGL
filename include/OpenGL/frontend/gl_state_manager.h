@@ -32,6 +32,8 @@ namespace OpenGL
                                                          const OpenGL::GetSetArgumentType&     in_arg_type,
                                                          void*                                 out_arg_value_ptr) const;
 
+       const PixelStoreState& get_pixel_store_state() const { return m_pixel_store_state; }
+
        const ContextState* get_state(const OpenGL::TimeMarker& in_time_marker = OpenGL::LATEST_SNAPSHOT_AVAILABLE) const;
 
        const OpenGL::GLBufferReference*       get_bound_buffer_object      (const OpenGL::BufferTarget&      in_target) const;
@@ -151,6 +153,8 @@ namespace OpenGL
 
         /* Private variables */
 
+        // Pixel transfers consume this state on the context thread before enqueueing GPU work.
+        PixelStoreState m_pixel_store_state;
         OpenGL::ErrorCode                                                                                                                   m_current_error_code;
         IContextObjectManagers*                                                                                                             m_object_managers_ptr;
         const IGLLimits* const                                                                                                              m_limits_ptr;

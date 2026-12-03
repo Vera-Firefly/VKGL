@@ -23,6 +23,9 @@ namespace OpenGL
 
         ~VKImageManager();
 
+        Anvil::ImageView* get_attachment_view(const OpenGL::VKImageReference* in_reference_ptr,
+                                             uint32_t in_mip, uint32_t in_layer) override;
+
         OpenGL::VKImageReferenceUniquePtr acquire_object(const GLuint&             in_id,
                                                           OpenGL::TimeMarker        in_frontend_object_creation_time,
                                                           OpenGL::TimeMarker        in_texture_marker);
@@ -45,12 +48,13 @@ namespace OpenGL
             TextureState							texture_state;
             RenderbufferState						renderbuffer_state;
             
-            Anvil::ImageUniquePtr                  image_ptr;
+            std::shared_ptr<Anvil::Image>                  image_ptr;
             Anvil::ImageViewUniquePtr                  image_view_ptr;
+            std::map<std::pair<uint32_t, uint32_t>, Anvil::ImageViewUniquePtr> attachment_views;
             Anvil::SamplerUniquePtr                  sampler_ptr;
             std::vector<OpenGL::VKImageReference*> reference_ptrs;
 
-            ImageProps(Anvil::ImageUniquePtr 	in_image_ptr,
+            ImageProps(std::shared_ptr<Anvil::Image> 	in_image_ptr,
             			Anvil::ImageViewUniquePtr in_image_view_ptr,
             			Anvil::SamplerUniquePtr 	in_sampler_ptr,
             			const uint32_t*				in_n_mipmaps,
@@ -68,7 +72,7 @@ namespace OpenGL
                 /* Stub */
             }
             
-            ImageProps(Anvil::ImageUniquePtr 	in_image_ptr,
+            ImageProps(std::shared_ptr<Anvil::Image> 	in_image_ptr,
             			Anvil::ImageViewUniquePtr in_image_view_ptr,
             			const RenderbufferState*	in_renderbuffer_state_ptr)
                 :renderbuffer_state	(*in_renderbuffer_state_ptr),
@@ -116,7 +120,8 @@ namespace OpenGL
         														OpenGL::TimeMarker 			in_frontend_time_marker,
         														bool							in_is_texture);
         Anvil::ImageViewUniquePtr create_vk_image_view     (const GLuint&               in_id,
-        														Anvil::Image*				in_image_ptr);
+                                                          Anvil::Image* in_image_ptr,
+                                                          const OpenGL::TextureState* texture_state = nullptr);
         Anvil::SamplerUniquePtr create_vk_sampler         (const GLuint&               in_id,
         														OpenGL::TimeMarker 		in_frontend_time_marker);
 

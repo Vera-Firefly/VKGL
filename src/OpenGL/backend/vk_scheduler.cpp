@@ -10,6 +10,7 @@
 #include "OpenGL/backend/nodes/vk_clear_node.h"
 #include "OpenGL/backend/nodes/vk_draw_node.h"
 #include "OpenGL/backend/nodes/vk_present_swapchain_image_node.h"
+#include "OpenGL/backend/nodes/vk_image_upload_node.h"
 #include "OpenGL/frontend/gl_buffer_manager.h"
 #include "Common/fence.h"
 #include "Common/logger.h"
@@ -251,6 +252,20 @@ void OpenGL::VKScheduler::process_command(OpenGL::CommandBaseUniquePtr in_comman
     
     switch (in_command_ptr->type)
     {
+        case OpenGL::CommandType::UPLOAD_TEXTURE_2D: {
+            auto command = std::unique_ptr<OpenGL::UploadTexture2DCommand>(
+                static_cast<OpenGL::UploadTexture2DCommand*>(in_command_ptr.release()));
+            const auto& payload = command->texture->get_payload();
+            auto image = m_backend_ptr->get_image_manager_ptr()->acquire_object(payload.id, payload.object_creation_time, payload.time_marker);
+            if (!image) {
+                fprintf(stderr, "[VKGL upload] image allocation failed id=%u level=%u\n", payload.id, command->level);
+                break;
+            }
+            m_backend_ptr->get_frame_graph_ptr()->add_node(OpenGL::VKFrameGraphNodeUniquePtr(
+                new OpenGL::VKNodes::ImageUpload(m_backend_ptr->get_device_ptr(), std::move(image), std::move(command)),
+                std::default_delete<OpenGL::IVKFrameGraphNode>()));
+            break;
+        }
         case OpenGL::CommandType::BUFFER_DATA:                 process_buffer_data_command                (std::move(in_command_ptr) );                                                   break;
         case OpenGL::CommandType::BUFFER_SUB_DATA:             process_buffer_sub_data_command            (std::move(in_command_ptr) );                                                   break;
         case OpenGL::CommandType::CLEAR:                       process_clear_command                      (dynamic_cast<OpenGL::ClearCommand*>                  (in_command_ptr.get() )); break;

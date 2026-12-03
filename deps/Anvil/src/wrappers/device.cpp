@@ -1337,7 +1337,7 @@ bool Anvil::BaseDevice::init_extension_func_ptrs()
     if (m_extension_enabled_info_ptr->get_device_extension_info()->ext_sample_locations() )
     {
         m_ext_sample_locations_extension_entrypoints.vkCmdSetSampleLocationsEXT                  = reinterpret_cast<PFN_vkCmdSetSampleLocationsEXT>                 (get_proc_address("vkCmdSetSampleLocationsEXT") );
-        m_ext_sample_locations_extension_entrypoints.vkGetPhysicalDeviceMultisamplePropertiesEXT = reinterpret_cast<PFN_vkGetPhysicalDeviceMultisamplePropertiesEXT>(get_proc_address("vkGetPhysicalDeviceMultisamplePropertiesEXT") );
+        m_ext_sample_locations_extension_entrypoints.vkGetPhysicalDeviceMultisamplePropertiesEXT = reinterpret_cast<PFN_vkGetPhysicalDeviceMultisamplePropertiesEXT>(Anvil::Vulkan::vkGetInstanceProcAddr(m_create_info_ptr->get_physical_device_ptrs().at(0)->get_instance()->get_instance_vk(), "vkGetPhysicalDeviceMultisamplePropertiesEXT") );
 
         anvil_assert(m_ext_sample_locations_extension_entrypoints.vkCmdSetSampleLocationsEXT                  != nullptr);
         anvil_assert(m_ext_sample_locations_extension_entrypoints.vkGetPhysicalDeviceMultisamplePropertiesEXT != nullptr);
@@ -1402,7 +1402,7 @@ bool Anvil::BaseDevice::init_extension_func_ptrs()
             if (m_extension_enabled_info_ptr->get_device_extension_info()->khr_swapchain() )
             {
                 m_khr_device_group_extension_entrypoints.vkAcquireNextImage2KHR                  = reinterpret_cast<PFN_vkAcquireNextImage2KHR>                 (get_proc_address("vkAcquireNextImage2KHR") );
-                m_khr_device_group_extension_entrypoints.vkGetPhysicalDevicePresentRectanglesKHR = reinterpret_cast<PFN_vkGetPhysicalDevicePresentRectanglesKHR>(get_proc_address("vkGetPhysicalDevicePresentRectanglesKHR") );
+                m_khr_device_group_extension_entrypoints.vkGetPhysicalDevicePresentRectanglesKHR = reinterpret_cast<PFN_vkGetPhysicalDevicePresentRectanglesKHR>(Anvil::Vulkan::vkGetInstanceProcAddr(m_create_info_ptr->get_physical_device_ptrs().at(0)->get_instance()->get_instance_vk(), "vkGetPhysicalDevicePresentRectanglesKHR") );
                 m_khr_device_group_extension_entrypoints.vkGetDeviceGroupSurfacePresentModesKHR  = reinterpret_cast<PFN_vkGetDeviceGroupSurfacePresentModesKHR> (get_proc_address("vkGetDeviceGroupSurfacePresentModesKHR") );
                 m_khr_device_group_extension_entrypoints.vkGetDeviceGroupPresentCapabilitiesKHR  = reinterpret_cast<PFN_vkGetDeviceGroupPresentCapabilitiesKHR> (get_proc_address("vkGetDeviceGroupPresentCapabilitiesKHR") );
 

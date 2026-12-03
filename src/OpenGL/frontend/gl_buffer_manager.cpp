@@ -6,6 +6,7 @@
 #include "OpenGL/converters.h"
 #include "OpenGL/frontend/gl_buffer_manager.h"
 #include "OpenGL/frontend/gl_reference.h"
+#include "OpenGL/utils_enum.h"
 
 
 OpenGL::GLBufferManager::GLBufferManager()
@@ -146,7 +147,37 @@ void OpenGL::GLBufferManager::get_buffer_property(const GLuint&                 
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    const auto* buffer = get_buffer_ptr(in_id, in_opt_time_marker_ptr);
+    if (!buffer || !out_result_ptr || in_n_args != 1) return;
+    int64_t value = 0;
+    switch (in_pname)
+    {
+        case BufferProperty::Buffer_Access: value = Utils::get_gl_enum_for_buffer_access(buffer->state.access); break;
+        case BufferProperty::Buffer_Access_Flags: value = buffer->state.map_flags; break;
+        case BufferProperty::Buffer_Map_Length: value = buffer->state.map_size; break;
+        case BufferProperty::Buffer_Map_Offset: value = buffer->state.map_start_offset; break;
+        case BufferProperty::Buffer_Mapped: value = buffer->state.mapped; break;
+        case BufferProperty::Buffer_Size: value = buffer->state.size; break;
+        case BufferProperty::Buffer_Usage: value = Utils::get_gl_enum_for_buffer_usage(buffer->state.usage); break;
+        default: return;
+    }
+    if (in_arg_type == GetSetArgumentType::Int64) *static_cast<int64_t*>(out_result_ptr) = value;
+    else if (in_arg_type == GetSetArgumentType::Int) *static_cast<int32_t*>(out_result_ptr) = static_cast<int32_t>(std::min<int64_t>(value, INT32_MAX));
+    else if (in_arg_type == GetSetArgumentType::Unsigned_Int) *static_cast<uint32_t*>(out_result_ptr) = static_cast<uint32_t>(value);
+}
+
+void OpenGL::GLBufferManager::set_mapping(GLuint id, void* pointer, uint64_t offset,
+                                          uint64_t length, BufferAccess access, GLbitfield flags)
+{
+    auto* buffer = get_buffer_ptr(id, nullptr);
+    if (!buffer) return;
+    buffer->state.map_pointer = pointer;
+    buffer->state.mapped = pointer != nullptr;
+    buffer->state.map_start_offset = pointer ? offset : 0;
+    buffer->state.map_size = pointer ? length : 0;
+    buffer->state.access = access;
+    buffer->state.map_flags = flags;
+    update_last_modified_time(id);
 }
 
 bool OpenGL::GLBufferManager::get_buffer_state_ptr(const GLuint&                     in_id,

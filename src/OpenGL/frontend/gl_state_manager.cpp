@@ -613,7 +613,13 @@ const OpenGL::GLBufferReference* OpenGL::GLStateManager::get_bound_buffer_object
     auto                             state_ptr  = reinterpret_cast<const OpenGL::ContextState*>(m_snapshot_manager_ptr->get_readonly_snapshot(OpenGL::LATEST_SNAPSHOT_AVAILABLE,
                                                                                                                                               false /* in_proxy_references_permitted */) );
 
-    vkgl_assert(in_target                                                       != OpenGL::BufferTarget::Element_Array_Buffer);
+    if (in_target == OpenGL::BufferTarget::Element_Array_Buffer)
+    {
+        const OpenGL::VertexArrayObjectState* vao_state_ptr = nullptr;
+        if (!m_object_managers_ptr->get_vao_manager_ptr()->get_vao_state_ptr(
+                state_ptr->vao_proxy_reference_ptr->get_payload().id, nullptr, &vao_state_ptr)) return nullptr;
+        return vao_state_ptr->element_array_buffer_binding_ptr.get();
+    }
     vkgl_assert(state_ptr->nonindexed_buffer_proxy_binding_ptrs.find(in_target) != state_ptr->nonindexed_buffer_proxy_binding_ptrs.end() );
 
     result_ptr = state_ptr->nonindexed_buffer_proxy_binding_ptrs.at(in_target).get();
@@ -752,8 +758,7 @@ void OpenGL::GLStateManager::get_pixel_store_parameter(const OpenGL::PixelStoreP
     FUN_ENTRY(DEBUG_DEPTH);
     
     const auto prop_map_iterator = m_pixel_store_prop_map.find(in_pname);
-    auto       state_ptr         = reinterpret_cast<const OpenGL::ContextState*>(m_snapshot_manager_ptr->get_readonly_snapshot(OpenGL::LATEST_SNAPSHOT_AVAILABLE,
-                                                                                                                               false /* in_proxy_references_permitted */) );
+    const auto* state_ptr = &m_pixel_store_state;
 
     vkgl_assert(prop_map_iterator != m_pixel_store_prop_map.end() );
     if (prop_map_iterator != m_pixel_store_prop_map.end() )
@@ -931,26 +936,28 @@ void OpenGL::GLStateManager::init_prop_maps()
         {OpenGL::ContextProperty::Stencil_Value_Mask,                         {OpenGL::GetSetArgumentType::Int,                           1, offsetof(OpenGL::ContextState, stencil_value_mask_front)} },
         {OpenGL::ContextProperty::Stencil_Writemask,                          {OpenGL::GetSetArgumentType::Int,                           1, offsetof(OpenGL::ContextState, stencil_writemask_front)} },
         {OpenGL::ContextProperty::Texture_Compression_Hint,                   {OpenGL::GetSetArgumentType::HintModeVKGL,                  1, offsetof(OpenGL::ContextState, hint_texture_compression)} },
-        {OpenGL::ContextProperty::Viewport,                                   {OpenGL::GetSetArgumentType::Float,                         1, offsetof(OpenGL::ContextState, viewport)} }
+        {OpenGL::ContextProperty::Viewport,                                   {OpenGL::GetSetArgumentType::Int,                           4, offsetof(OpenGL::ContextState, viewport)} }
     };
 
     m_pixel_store_prop_map =
     {
-        {OpenGL::PixelStoreProperty::Pack_Alignment,      {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::ContextState, pack_alignment)}    },
-        {OpenGL::PixelStoreProperty::Pack_Image_Height,   {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::ContextState, pack_image_height)} },
-        {OpenGL::PixelStoreProperty::Pack_LSB_First,      {OpenGL::GetSetArgumentType::Boolean, 1, offsetof(OpenGL::ContextState, pack_lsb_first)}    },
-        {OpenGL::PixelStoreProperty::Pack_Row_Length,     {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::ContextState, pack_row_length)}   },
-        {OpenGL::PixelStoreProperty::Pack_Skip_Images,    {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::ContextState, pack_skip_images)}  },
-        {OpenGL::PixelStoreProperty::Pack_Skip_Rows,      {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::ContextState, pack_skip_rows)}    },
-        {OpenGL::PixelStoreProperty::Pack_Swap_Bytes,     {OpenGL::GetSetArgumentType::Boolean, 1, offsetof(OpenGL::ContextState, pack_swap_bytes)}   },
+        {OpenGL::PixelStoreProperty::Pack_Alignment,      {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::PixelStoreState, pack_alignment)}    },
+        {OpenGL::PixelStoreProperty::Pack_Image_Height,   {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::PixelStoreState, pack_image_height)} },
+        {OpenGL::PixelStoreProperty::Pack_LSB_First,      {OpenGL::GetSetArgumentType::Boolean, 1, offsetof(OpenGL::PixelStoreState, pack_lsb_first)}    },
+        {OpenGL::PixelStoreProperty::Pack_Row_Length,     {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::PixelStoreState, pack_row_length)}   },
+        {OpenGL::PixelStoreProperty::Pack_Skip_Images,    {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::PixelStoreState, pack_skip_images)}  },
+        {OpenGL::PixelStoreProperty::Pack_Skip_Pixels, {OpenGL::GetSetArgumentType::Int, 1, offsetof(OpenGL::PixelStoreState, pack_skip_pixels)} },
+        {OpenGL::PixelStoreProperty::Pack_Skip_Rows,      {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::PixelStoreState, pack_skip_rows)}    },
+        {OpenGL::PixelStoreProperty::Pack_Swap_Bytes,     {OpenGL::GetSetArgumentType::Boolean, 1, offsetof(OpenGL::PixelStoreState, pack_swap_bytes)}   },
 
-        {OpenGL::PixelStoreProperty::Unpack_Alignment,    {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::ContextState, unpack_alignment)}    },
-        {OpenGL::PixelStoreProperty::Unpack_Image_Height, {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::ContextState, unpack_image_height)} },
-        {OpenGL::PixelStoreProperty::Unpack_LSB_First,    {OpenGL::GetSetArgumentType::Boolean, 1, offsetof(OpenGL::ContextState, unpack_lsb_first)}    },
-        {OpenGL::PixelStoreProperty::Unpack_Row_Length,   {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::ContextState, unpack_row_length)}   },
-        {OpenGL::PixelStoreProperty::Unpack_Skip_Images,  {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::ContextState, unpack_skip_images)}  },
-        {OpenGL::PixelStoreProperty::Unpack_Skip_Rows,    {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::ContextState, unpack_skip_rows)}    },
-        {OpenGL::PixelStoreProperty::Unpack_Swap_Bytes,   {OpenGL::GetSetArgumentType::Boolean, 1, offsetof(OpenGL::ContextState, unpack_swap_bytes)}   },
+        {OpenGL::PixelStoreProperty::Unpack_Alignment,    {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::PixelStoreState, unpack_alignment)}    },
+        {OpenGL::PixelStoreProperty::Unpack_Image_Height, {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::PixelStoreState, unpack_image_height)} },
+        {OpenGL::PixelStoreProperty::Unpack_LSB_First,    {OpenGL::GetSetArgumentType::Boolean, 1, offsetof(OpenGL::PixelStoreState, unpack_lsb_first)}    },
+        {OpenGL::PixelStoreProperty::Unpack_Row_Length,   {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::PixelStoreState, unpack_row_length)}   },
+        {OpenGL::PixelStoreProperty::Unpack_Skip_Images,  {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::PixelStoreState, unpack_skip_images)}  },
+        {OpenGL::PixelStoreProperty::Unpack_Skip_Pixels, {OpenGL::GetSetArgumentType::Int, 1, offsetof(OpenGL::PixelStoreState, unpack_skip_pixels)} },
+        {OpenGL::PixelStoreProperty::Unpack_Skip_Rows,    {OpenGL::GetSetArgumentType::Int,     1, offsetof(OpenGL::PixelStoreState, unpack_skip_rows)}    },
+        {OpenGL::PixelStoreProperty::Unpack_Swap_Bytes,   {OpenGL::GetSetArgumentType::Boolean, 1, offsetof(OpenGL::PixelStoreState, unpack_swap_bytes)}   },
     };
 
     m_point_prop_map =
@@ -1449,12 +1456,25 @@ void OpenGL::GLStateManager::set_pixel_store_property(const OpenGL::PixelStorePr
     FUN_ENTRY(DEBUG_DEPTH);
     
     const auto prop_map_iterator = m_pixel_store_prop_map.find(in_property);
-    auto       state_ptr         = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
+    auto       state_ptr         = &m_pixel_store_state;
 
     vkgl_assert(prop_map_iterator != m_pixel_store_prop_map.end() );
     if (prop_map_iterator != m_pixel_store_prop_map.end() )
     {
         const auto& prop_props = prop_map_iterator->second;
+
+        auto* destination = reinterpret_cast<char*>(state_ptr) + prop_props.value_offset;
+        if (prop_props.getter_value_type == OpenGL::GetSetArgumentType::Boolean) {
+            bool value = false;
+            OpenGL::Converters::convert(in_arg_type, in_arg_value_ptr, 1,
+                                        OpenGL::GetSetArgumentType::Boolean, &value);
+            if (*reinterpret_cast<bool*>(destination) == value) return;
+        } else {
+            uint32_t value = 0;
+            OpenGL::Converters::convert(in_arg_type, in_arg_value_ptr, 1,
+                                        OpenGL::GetSetArgumentType::Int, &value);
+            if (*reinterpret_cast<uint32_t*>(destination) == value) return;
+        }
 
         OpenGL::Converters::convert(in_arg_type,
                                     in_arg_value_ptr,
@@ -1463,10 +1483,6 @@ void OpenGL::GLStateManager::set_pixel_store_property(const OpenGL::PixelStorePr
                                     reinterpret_cast<char*>(state_ptr) + prop_map_iterator->second.value_offset);
     }
 
-    /* TODO: if (modified) */
-    {
-        m_snapshot_manager_ptr->update_last_modified_time();
-    }
 }
 
 void OpenGL::GLStateManager::set_point_property(const OpenGL::PointProperty&      in_property,

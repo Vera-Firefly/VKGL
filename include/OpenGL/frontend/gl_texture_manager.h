@@ -28,7 +28,8 @@ namespace OpenGL
                                          const OpenGL::GetSetArgumentType&   in_arg_type,
                                          void*                               out_arg_value_ptr) const;
 		bool get_texture_target			(const GLuint&                     in_id,
-										OpenGL::TextureTarget*		out_target_ptr) const;
+										OpenGL::TextureTarget*		out_target_ptr,
+                                        const OpenGL::TimeMarker* in_time_marker_ptr = nullptr) const;
         bool get_texture_state_ptr		(const GLuint&                     in_id,
                                   		const OpenGL::TimeMarker*         in_opt_time_marker_ptr,
                                   		const OpenGL::TextureState**       out_state_ptr) const;

@@ -258,6 +258,19 @@ static void convert_from_i32(const void*                       in_vals_ptr,
                 break;
             }
 
+            case OpenGL::GetSetArgumentType::TextureCompareFunctionVKGL:
+                (reinterpret_cast<OpenGL::TextureCompareFunction*>(out_result_ptr))[n_val] =
+                    OpenGL::Utils::get_texture_compare_function_for_gl_enum(in_vals_i32_ptr[n_val]);
+                break;
+            case OpenGL::GetSetArgumentType::TextureCompareModeVKGL:
+                (reinterpret_cast<OpenGL::TextureCompareMode*>(out_result_ptr))[n_val] =
+                    OpenGL::Utils::get_texture_compare_mode_for_gl_enum(in_vals_i32_ptr[n_val]);
+                break;
+            case OpenGL::GetSetArgumentType::DepthStencilTextureModeVKGL:
+                (reinterpret_cast<OpenGL::DepthStencilTextureMode*>(out_result_ptr))[n_val] =
+                    OpenGL::Utils::get_depth_stencil_texture_mode_for_gl_enum(in_vals_i32_ptr[n_val]);
+                break;
+
             case OpenGL::GetSetArgumentType::TextureMagFilterVKGL:
             {
                 OpenGL::TextureMagFilter* result_ptr = reinterpret_cast<OpenGL::TextureMagFilter*>(out_result_ptr) + n_val;

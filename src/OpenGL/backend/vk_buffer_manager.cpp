@@ -65,8 +65,15 @@ OpenGL::VKBufferReferenceUniquePtr OpenGL::VKBufferManager::acquire_object(const
                                                              &frontend_buffer_state_ptr);
             vkgl_assert(frontend_buffer_state_ptr != nullptr);
 
-            auto new_buffer_ptr = create_vk_buffer(in_id,
-                                                   frontend_buffer_state_ptr);
+            std::shared_ptr<Anvil::Buffer> new_buffer_ptr;
+            if (!buffer_data_ptr->buffer_map.empty()) {
+                const auto& previous = buffer_data_ptr->buffer_map.rbegin()->second->buffer_ptr;
+                if (previous->get_create_info_ptr()->get_size() == frontend_buffer_state_ptr->size &&
+                    can_buffer_handle_frontend_reqs(previous.get(), frontend_buffer_state_ptr->buffer_targets_used.size(),
+                        frontend_buffer_state_ptr->buffer_targets_used.data(), frontend_buffer_state_ptr->size))
+                    new_buffer_ptr = previous;
+            }
+            if (!new_buffer_ptr) new_buffer_ptr = create_vk_buffer(in_id, frontend_buffer_state_ptr);
             vkgl_assert(new_buffer_ptr != nullptr);
 
             ref_buffer_ptr = new_buffer_ptr.get();
@@ -319,19 +326,11 @@ void OpenGL::VKBufferManager::on_reference_destroyed(BufferData*                
         }
     }
 
-	{
-    	auto current_buffer_iterator = in_buffer_data_ptr->buffer_map.begin();
-    	
-    	while (current_buffer_iterator->first != in_buffer_data_ptr->buffer_map.rbegin()->first)
-    	{
-    		if (current_buffer_iterator->second->reference_ptrs.size() == 0)
-    		{
-    			in_buffer_data_ptr->buffer_map.erase(current_buffer_iterator);
-    		}
-    		
-        	current_buffer_iterator = in_buffer_data_ptr->buffer_map.begin();
-    	}
-	}
+    for (auto it = in_buffer_data_ptr->buffer_map.begin();
+         it != in_buffer_data_ptr->buffer_map.end() && std::next(it) != in_buffer_data_ptr->buffer_map.end();) {
+        if (it->second->reference_ptrs.empty()) it = in_buffer_data_ptr->buffer_map.erase(it);
+        else ++it;
+    }
 
     if (get_n_references(in_buffer_data_ptr)   == 0 &&
         in_buffer_data_ptr->has_been_destroyed)

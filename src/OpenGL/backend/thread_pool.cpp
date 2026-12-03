@@ -11,10 +11,6 @@ OpenGL::ThreadPool::Task::Task(std::function<void()> in_callback_func,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    enkiAddTaskSetArgs(m_enki_task_set_ptr->get_task_scheduler_ptr(),
-                         m_enki_task_set_ptr->get_enki_task_set_ptr (),
-                         this,
-                         1); /* setSize_ */
 }
 
 void OpenGL::ThreadPool::Task::handle_callback(uint32_t in_start,
@@ -32,7 +28,8 @@ void OpenGL::ThreadPool::Task::handle_callback(uint32_t in_start,
 
     task_ptr->m_callback_func();
 
-    delete task_ptr;
+    // The scheduler marks this task complete after the callback returns.
+    // Its task set must remain alive until that point.
 }
 
 OpenGL::ThreadPool::ThreadPool()
@@ -50,6 +47,7 @@ OpenGL::ThreadPool::~ThreadPool()
     vkgl_assert(m_task_scheduler_ptr != nullptr);
 
     enkiWaitForAll         (m_task_scheduler_ptr);
+    m_tasks.clear();
     enkiDeleteTaskScheduler(m_task_scheduler_ptr);
 }
 
@@ -101,8 +99,17 @@ void OpenGL::ThreadPool::submit_task(std::function<void()> in_callback)
     );
     vkgl_assert(enki_task_set_ptr != nullptr);
 
-    /* NOTE: Task instance deletes itself upon completion */
-    task_ptr = new Task(in_callback,
+    std::lock_guard<std::mutex> lock(m_tasks_mutex);
+    for (auto it = m_tasks.begin(); it != m_tasks.end();)
+    {
+        if (enkiIsTaskSetComplete(m_task_scheduler_ptr, (*it)->get_enki_task_set_ptr()->get_enki_task_set_ptr()))
+            it = m_tasks.erase(it);
+        else
+            ++it;
+    }
+    task_ptr = new Task(std::move(in_callback),
                         std::move(enki_task_set_ptr) );
     vkgl_assert(task_ptr != nullptr);
+    m_tasks.emplace_back(task_ptr);
+    enkiAddTaskSetArgs(m_task_scheduler_ptr, task_ptr->get_enki_task_set_ptr()->get_enki_task_set_ptr(), task_ptr, 1);
 }

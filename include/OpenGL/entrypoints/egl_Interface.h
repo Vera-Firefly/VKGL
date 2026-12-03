@@ -34,4 +34,9 @@ typedef struct {
 	PTR_finish 						p_finish;
 } egl_Interface_t;
 
+extern "C" {
+extern __attribute__((visibility("default"))) egl_Interface_t EGLInterface;
+__attribute__((visibility("default"))) void* vkglGetProcAddress(const char* name);
+}
+
 #endif //OPENGL_EGL_INTERFACE_H

@@ -678,8 +678,7 @@ bool OpenGL::GLProgramManager::get_active_uniform_by_name(const GLuint&         
 
     if (uniform_iterator == post_link_data_ptr->active_uniform_by_name_map.end() )
     {
-        vkgl_assert(uniform_iterator != post_link_data_ptr->active_uniform_by_name_map.end() )
-
+        if (out_opt_location_ptr) *out_opt_location_ptr = -1;
         goto end;
     }
 

@@ -113,34 +113,6 @@ Anvil::DescriptorSetGroup::DescriptorSetGroup(const DescriptorSetGroup* in_paren
         current_descriptor_type_props.second.n_overhead_allocations = 0;
     }
 
-    /* Initialize descriptor pool */
-    {
-        auto     dp_create_info_ptr = Anvil::DescriptorPoolCreateInfo::create(in_parent_dsg_ptr->m_device_ptr,
-                                                                              in_parent_dsg_ptr->m_descriptor_pool_ptr->get_create_info_ptr()->get_n_maximum_sets(),
-                                                                              in_parent_dsg_ptr->m_descriptor_pool_ptr->get_create_info_ptr()->get_create_flags  (),
-                                                                              Anvil::Utils::convert_boolean_to_mt_safety_enum(is_mt_safe() ));
-        uint32_t total_pool_size    = 0;
-
-        for (const auto& current_descriptor_type_props : m_descriptor_type_properties)
-        {
-            dp_create_info_ptr->set_n_descriptors_for_descriptor_type(current_descriptor_type_props.first,
-                                                                      current_descriptor_type_props.second.pool_size);
-
-            total_pool_size += current_descriptor_type_props.second.pool_size;
-        }
-
-        if (total_pool_size == 0)
-        {
-            /* Request space for anything. This is required for correct dummy DSG support, as zero-sized pools are forbidden by the spec. */
-            anvil_assert(dp_create_info_ptr->get_n_descriptors_for_descriptor_type(Anvil::DescriptorType::SAMPLER) == 0);
-
-            dp_create_info_ptr->set_n_descriptors_for_descriptor_type(Anvil::DescriptorType::SAMPLER,
-                                                                      1);
-        }
-
-        m_descriptor_pool_ptr = Anvil::DescriptorPool::create(std::move(dp_create_info_ptr) );
-    }
-
     /* Configure the new DSG instance to use the specified parent DSG */
     for (const auto& ds : in_parent_dsg_ptr->m_descriptor_sets)
     {
@@ -313,7 +285,8 @@ bool Anvil::DescriptorSetGroup::bake_descriptor_sets()
         );
     }
 
-    anvil_assert(m_descriptor_pool_ptr != nullptr);
+    auto pool_ptr = m_shared_descriptor_pool_ptr ? m_shared_descriptor_pool_ptr.get() : m_descriptor_pool_ptr.get();
+    anvil_assert(pool_ptr != nullptr);
 
 
     /* Copy layout descriptors to the helper vector.. */
@@ -357,7 +330,8 @@ bool Anvil::DescriptorSetGroup::bake_descriptor_sets()
     }
 
     /* Reset all previous allocations */
-    m_descriptor_pool_ptr->reset();
+    // Shared pools contain descriptor sets from other draws and must retain them.
+    if (!m_shared_descriptor_pool_ptr) pool_ptr->reset();
 
     /* Grab descriptor sets from the pool. */
     auto ds_iterator = m_descriptor_sets.begin();
@@ -365,7 +339,7 @@ bool Anvil::DescriptorSetGroup::bake_descriptor_sets()
     dses.resize(n_sets);
 
     /* Allocate everything from scratch */
-    result = m_descriptor_pool_ptr->alloc_descriptor_sets(n_sets,
+    result = pool_ptr->alloc_descriptor_sets(n_sets,
                                                          &allocations.at(0),
                                                          &dses.at       (0) );
     anvil_assert(result);
@@ -418,7 +392,34 @@ Anvil::DescriptorSetGroupUniquePtr Anvil::DescriptorSetGroup::create(const Anvil
 }
 
 /* Please see header for specification */
-Anvil::DescriptorSetGroupUniquePtr Anvil::DescriptorSetGroup::create(const Anvil::DescriptorSetGroup* in_parent_dsg_ptr)
+std::shared_ptr<Anvil::DescriptorPool> Anvil::DescriptorSetGroup::create_pool(uint32_t in_n_groups) const
+{
+    if (in_n_groups == 0 || m_n_unique_dses == 0 || in_n_groups > UINT32_MAX / m_n_unique_dses) return nullptr;
+    auto info = Anvil::DescriptorPoolCreateInfo::create(m_device_ptr, m_n_unique_dses * in_n_groups,
+        m_descriptor_pool_ptr->get_create_info_ptr()->get_create_flags(), Anvil::Utils::convert_boolean_to_mt_safety_enum(is_mt_safe()));
+    std::map<Anvil::DescriptorType, uint32_t> counts;
+    for (const auto& ds : m_descriptor_sets) {
+        const auto layout = ds.second->layout_ptr ? ds.second->layout_ptr.get() : m_device_ptr->get_dummy_descriptor_set_layout();
+        const auto layout_info = layout->get_create_info();
+        uint32_t variable_index = UINT32_MAX, variable_size = 0;
+        const bool variable = layout_info->contains_variable_descriptor_count_binding(&variable_index, &variable_size);
+        for (uint32_t i = 0; i < layout_info->get_n_bindings(); ++i) {
+            Anvil::DescriptorType type;
+            uint32_t size, binding;
+            layout_info->get_binding_properties_by_index_number(i, &binding, &type, &size, nullptr, nullptr, nullptr);
+            if (variable && binding == variable_index) size = variable_size;
+            if (size > UINT32_MAX / in_n_groups || counts[type] > UINT32_MAX - size * in_n_groups) return nullptr;
+            counts[type] += size * in_n_groups;
+        }
+    }
+    // Vulkan requires a nonempty pool size list even for layouts with no bindings.
+    if (counts.empty()) counts[Anvil::DescriptorType::SAMPLER] = 1;
+    for (const auto& count : counts) info->set_n_descriptors_for_descriptor_type(count.first, count.second);
+    return std::shared_ptr<Anvil::DescriptorPool>(Anvil::DescriptorPool::create(std::move(info)).release());
+}
+
+Anvil::DescriptorSetGroupUniquePtr Anvil::DescriptorSetGroup::create(const Anvil::DescriptorSetGroup* in_parent_dsg_ptr,
+                                                                    std::shared_ptr<Anvil::DescriptorPool> in_pool)
 {
     Anvil::DescriptorSetGroupUniquePtr result_ptr(nullptr,
                                                   std::default_delete<Anvil::DescriptorSetGroup>() );
@@ -429,7 +430,8 @@ Anvil::DescriptorSetGroupUniquePtr Anvil::DescriptorSetGroup::create(const Anvil
 
     if (result_ptr != nullptr)
     {
-        result_ptr->bake_descriptor_pool();
+        result_ptr->m_shared_descriptor_pool_ptr = std::move(in_pool);
+        if (!result_ptr->m_shared_descriptor_pool_ptr && !result_ptr->bake_descriptor_pool()) return nullptr;
 
         if (!result_ptr->bake_descriptor_sets() )
         {

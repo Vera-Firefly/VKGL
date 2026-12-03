@@ -4,6 +4,8 @@
  */
 #include "Anvil/include/misc/buffer_create_info.h"
 #include "Anvil/include/misc/image_view_create_info.h"
+#include "Anvil/include/misc/image_create_info.h"
+#include "Anvil/include/wrappers/image.h"
 #include "Anvil/include/wrappers/buffer.h"
 #include "Anvil/include/wrappers/image_view.h"
 #include "Anvil/include/wrappers/command_buffer.h"
@@ -11,6 +13,7 @@
 #include "Anvil/include/wrappers/swapchain.h"
 #include "Anvil/include/wrappers/graphics_pipeline_manager.h"
 #include "OpenGL/backend/nodes/vk_draw_node.h"
+#include "OpenGL/perf_scope.h"
 #include "OpenGL/backend/vk_buffer_manager.h"
 #include "OpenGL/backend/vk_image_manager.h"
 #include "OpenGL/backend/vk_gfx_pipeline_manager.h"
@@ -24,6 +27,7 @@
 #include "OpenGL/frontend/gl_limits.h"
 #include "OpenGL/types.h"
 #include "OpenGL/utils_enum.h"
+#include "OpenGL/draw_geometry.h"
 
 OpenGL::VKNodes::Draw::Draw(const DrawType&                                  in_type,
                             const IContextObjectManagers*                    in_frontend_ptr,
@@ -44,7 +48,6 @@ OpenGL::VKNodes::Draw::Draw(const DrawType&                                  in_
     m_frontend_context_state_ptr = m_frontend_ptr->get_state_manager_ptr()->get_state(m_frontend_context_state_reference_ptr->get_payload().time_marker);
     vkgl_assert(m_frontend_context_state_ptr != nullptr);
 
-	init_info();
 }
 
 OpenGL::VKNodes::Draw::~Draw()
@@ -91,6 +94,7 @@ OpenGL::VKFrameGraphNodeUniquePtr OpenGL::VKNodes::Draw::create(const DrawType& 
         new_node_ptr->m_args.index_buffer_offset = in_opt_index_buffer_offset;
         new_node_ptr->m_args.index_data_type     = in_opt_index_data_type;
         new_node_ptr->m_args.mode                = in_mode;
+        new_node_ptr->init_info();
     }
 
     return result_ptr;
@@ -123,10 +127,12 @@ void OpenGL::VKNodes::Draw::init_info()
      * 1a. Expose as inputs any buffers the draw call uses for vertex array fetches. */
     {
 
-        for (const auto& current_vaa : frontend_vao_state_ptr->vertex_attribute_arrays)
+        m_owned_buffer_reference_ptrs.resize(frontend_vao_state_ptr->vertex_attribute_arrays.size());
+        for (size_t attribute_index = 0; attribute_index < frontend_vao_state_ptr->vertex_attribute_arrays.size(); ++attribute_index)
         {
+            const auto& current_vaa = frontend_vao_state_ptr->vertex_attribute_arrays[attribute_index];
             VKBufferReferenceUniquePtr backend_buffer_reference_ptr;
-            const auto&                frontend_buffer_reference_ptr = current_vaa.buffer_binding_ptr;
+            const auto& frontend_buffer_reference_ptr = m_frontend_context_state_binding_references_ptr->vertex_buffer_references[attribute_index];
 
             if (frontend_buffer_reference_ptr == nullptr)
             {
@@ -141,21 +147,22 @@ void OpenGL::VKNodes::Draw::init_info()
             m_info_ptr->inputs.push_back(
                 OpenGL::NodeIO(backend_buffer_reference_ptr.get(),
                                reinterpret_cast<VkDeviceSize>(current_vaa.pointer), /* in_start_offset */
-                               OpenGL::Utils::get_n_bytes_for_vertex_attribute_array_type(current_vaa.type) * current_vaa.stride,
+                               backend_buffer_reference_ptr->get_payload().buffer_ptr->get_create_info_ptr()->get_size() - reinterpret_cast<VkDeviceSize>(current_vaa.pointer),
                                Anvil::PipelineStageFlagBits::VERTEX_INPUT_BIT,
                                Anvil::AccessFlagBits::VERTEX_ATTRIBUTE_READ_BIT)
             );
 
-            m_owned_buffer_reference_ptrs.push_back(std::move(backend_buffer_reference_ptr) );
+            m_owned_buffer_reference_ptrs[attribute_index] = std::move(backend_buffer_reference_ptr);
         }
     }
 
     /* 1b. Same goes for index buffers */
     if (m_type == DrawType::Indexed)
     {
-        auto        backend_index_buffer_reference_ptr  = backend_buffer_manager_ptr->acquire_object           (frontend_vao_state_ptr->element_array_buffer_binding_ptr->get_payload().id,
-                                                                                                                frontend_vao_state_ptr->element_array_buffer_binding_ptr->get_payload().object_creation_time,
-                                                                                                                frontend_vao_state_ptr->element_array_buffer_binding_ptr->get_payload().time_marker);
+        const auto& index_payload = m_frontend_context_state_binding_references_ptr->index_buffer_reference->get_payload();
+        auto backend_index_buffer_reference_ptr = backend_buffer_manager_ptr->acquire_object(index_payload.id,
+                                                                                           index_payload.object_creation_time,
+                                                                                           index_payload.time_marker);
         const auto  index_size                         = OpenGL::Utils::get_draw_call_index_type_size_per_index(m_args.index_data_type);
         const auto  index_buffer_binding_size          = m_args.count * index_size;
 
@@ -247,14 +254,12 @@ void OpenGL::VKNodes::Draw::init_info()
                                                   (m_frontend_context_state_ptr->stencil_writemask_back  != 0 ||
                                                    m_frontend_context_state_ptr->stencil_writemask_front != 0));
     
-                const auto ds_layout = ( uses_depth_writes &&  uses_stencil_writes) ? Anvil::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                                     : ( uses_depth_writes && !uses_stencil_writes) ? Anvil::ImageLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL
-                                     : (!uses_depth_writes &&  uses_stencil_writes) ? Anvil::ImageLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
-                                     : ( uses_depth_reads  ||  uses_stencil_reads)  ? Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                                                                                    : Anvil::ImageLayout::UNKNOWN;
+                const auto ds_layout = (uses_depth_writes || uses_stencil_writes) ? Anvil::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                     : (uses_depth_reads || uses_stencil_reads) ? Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                     : Anvil::ImageLayout::UNKNOWN;
     
                 const Anvil::PipelineStageFlags pipeline_stages  = (Anvil::PipelineStageFlagBits::COLOR_ATTACHMENT_OUTPUT_BIT)                                                                                                   |
-                                                                   ((uses_depth_writes  || uses_stencil_writes) ? Anvil::PipelineStageFlagBits::EARLY_FRAGMENT_TESTS_BIT | Anvil::PipelineStageFlagBits::LATE_FRAGMENT_TESTS_BIT
+                                                                   ((uses_depth_reads || uses_stencil_reads || uses_depth_writes || uses_stencil_writes) ? Anvil::PipelineStageFlagBits::EARLY_FRAGMENT_TESTS_BIT | Anvil::PipelineStageFlagBits::LATE_FRAGMENT_TESTS_BIT
                                                                                                                 : Anvil::PipelineStageFlagBits::NONE);
                 const auto                      access_mask      = ((uses_color_reads)                          ? Anvil::AccessFlagBits::COLOR_ATTACHMENT_READ_BIT          : Anvil::AccessFlagBits::NONE)      |
                                                                    ((uses_color_writes)                         ? Anvil::AccessFlagBits::COLOR_ATTACHMENT_WRITE_BIT         : Anvil::AccessFlagBits::NONE)      |
@@ -293,14 +298,12 @@ void OpenGL::VKNodes::Draw::init_info()
                                                   (m_frontend_context_state_ptr->stencil_writemask_back  != 0 ||
                                                    m_frontend_context_state_ptr->stencil_writemask_front != 0));
     
-                const auto ds_layout = ( uses_depth_writes &&  uses_stencil_writes) ? Anvil::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                                     : ( uses_depth_writes && !uses_stencil_writes) ? Anvil::ImageLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL
-                                     : (!uses_depth_writes &&  uses_stencil_writes) ? Anvil::ImageLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
-                                     : ( uses_depth_reads  ||  uses_stencil_reads)  ? Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                                                                                    : Anvil::ImageLayout::UNKNOWN;
+                const auto ds_layout = (uses_depth_writes || uses_stencil_writes) ? Anvil::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                     : (uses_depth_reads || uses_stencil_reads) ? Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                     : Anvil::ImageLayout::UNKNOWN;
     
                 const Anvil::PipelineStageFlags pipeline_stages  = (Anvil::PipelineStageFlagBits::COLOR_ATTACHMENT_OUTPUT_BIT)                                                                                                   |
-                                                                   ((uses_depth_writes  || uses_stencil_writes) ? Anvil::PipelineStageFlagBits::EARLY_FRAGMENT_TESTS_BIT | Anvil::PipelineStageFlagBits::LATE_FRAGMENT_TESTS_BIT
+                                                                   ((uses_depth_reads || uses_stencil_reads || uses_depth_writes || uses_stencil_writes) ? Anvil::PipelineStageFlagBits::EARLY_FRAGMENT_TESTS_BIT | Anvil::PipelineStageFlagBits::LATE_FRAGMENT_TESTS_BIT
                                                                                                                 : Anvil::PipelineStageFlagBits::NONE);
                 const auto                      access_mask      = ((uses_color_reads)                          ? Anvil::AccessFlagBits::COLOR_ATTACHMENT_READ_BIT          : Anvil::AccessFlagBits::NONE)      |
                                                                    ((uses_color_writes)                         ? Anvil::AccessFlagBits::COLOR_ATTACHMENT_WRITE_BIT         : Anvil::AccessFlagBits::NONE)      |
@@ -355,10 +358,10 @@ void OpenGL::VKNodes::Draw::init_info()
                             /* Prepare subresource range struct. */
                             {
                                 subresource_range.aspect_mask      = Anvil::ImageAspectFlagBits::COLOR_BIT;
-                                subresource_range.base_array_layer = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_base_layer();
-                                subresource_range.base_mip_level   = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_base_mipmap_level();
-                                subresource_range.layer_count      = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_n_layers();
-                                subresource_range.level_count      = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_n_mipmaps();
+                                subresource_range.base_array_layer = gl_attachment_type == OpenGL::FramebufferAttachmentObjectType::Renderbuffer ? 0 : fb_state_ptr->color_attachments.at(n_attachment).texture_layer;
+                                subresource_range.base_mip_level = gl_attachment_type == OpenGL::FramebufferAttachmentObjectType::Renderbuffer ? 0 : fb_state_ptr->color_attachments.at(n_attachment).texture_level;
+                                subresource_range.layer_count = 1;
+                                subresource_range.level_count = 1;
                             }
                             
                             switch (current_draw_buffer)
@@ -373,7 +376,7 @@ void OpenGL::VKNodes::Draw::init_info()
                                                                       Anvil::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, /* in_color_image_layout */
                                                                       pipeline_stages,
                                                                       ((access_mask & Anvil::AccessFlagBits::COLOR_ATTACHMENT_READ_BIT) |
-                                                                      (access_mask & Anvil::AccessFlagBits::COLOR_ATTACHMENT_READ_BIT) ),
+                                                                      (access_mask & Anvil::AccessFlagBits::COLOR_ATTACHMENT_WRITE_BIT) ),
                                                                       n_draw_buffer);
                 
                                     m_info_ptr->inputs.push_back(new_node_io);
@@ -405,7 +408,7 @@ void OpenGL::VKNodes::Draw::init_info()
                                                                       Anvil::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, /* in_color_image_layout */
                                                                       pipeline_stages,
                                                                       ((access_mask & Anvil::AccessFlagBits::COLOR_ATTACHMENT_READ_BIT) |
-                                                                      (access_mask & Anvil::AccessFlagBits::COLOR_ATTACHMENT_READ_BIT) ),
+                                                                      (access_mask & Anvil::AccessFlagBits::COLOR_ATTACHMENT_WRITE_BIT) ),
                                                                       n_draw_buffer);
                 
                                     m_info_ptr->inputs.push_back(new_node_io);
@@ -473,10 +476,10 @@ void OpenGL::VKNodes::Draw::init_info()
                         /* Prepare subresource range struct. */
                         {
                             subresource_range.aspect_mask      = Anvil::ImageAspectFlagBits::DEPTH_BIT;
-                            subresource_range.base_array_layer = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_base_layer();
-                            subresource_range.base_mip_level   = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_base_mipmap_level();
-                            subresource_range.layer_count      = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_n_layers();
-                            subresource_range.level_count      = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_n_mipmaps();
+                            subresource_range.base_array_layer = gl_attachment_type == OpenGL::FramebufferAttachmentObjectType::Renderbuffer ? 0 : fb_state_ptr->depth_attachment.texture_layer;
+                            subresource_range.base_mip_level = gl_attachment_type == OpenGL::FramebufferAttachmentObjectType::Renderbuffer ? 0 : fb_state_ptr->depth_attachment.texture_level;
+                            subresource_range.layer_count = 1;
+                            subresource_range.level_count = 1;
                         }
                     	
                         auto new_node_io = OpenGL::NodeIO(vk_image_reference_ptr.get(),
@@ -488,7 +491,7 @@ void OpenGL::VKNodes::Draw::init_info()
                                                           (access_mask & Anvil::AccessFlagBits::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) ),
                                                           UINT32_MAX); //< in_fs_output_location - irrelevant
                     	
-                    	if (uses_depth_reads)
+                    if (uses_depth_reads || uses_depth_writes)
                     	{
                         	m_info_ptr->inputs.push_back(new_node_io);
                     	}
@@ -537,10 +540,10 @@ void OpenGL::VKNodes::Draw::init_info()
                         /* Prepare subresource range struct. */
                         {
                             subresource_range.aspect_mask      = Anvil::ImageAspectFlagBits::STENCIL_BIT;
-                            subresource_range.base_array_layer = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_base_layer();
-                            subresource_range.base_mip_level   = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_base_mipmap_level();
-                            subresource_range.layer_count      = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_n_layers();
-                            subresource_range.level_count      = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_n_mipmaps();
+                            subresource_range.base_array_layer = gl_attachment_type == OpenGL::FramebufferAttachmentObjectType::Renderbuffer ? 0 : fb_state_ptr->stencil_attachment.texture_layer;
+                            subresource_range.base_mip_level = gl_attachment_type == OpenGL::FramebufferAttachmentObjectType::Renderbuffer ? 0 : fb_state_ptr->stencil_attachment.texture_level;
+                            subresource_range.layer_count = 1;
+                            subresource_range.level_count = 1;
                         }
                     	
                         auto new_node_io = OpenGL::NodeIO(vk_image_reference_ptr.get(),
@@ -552,7 +555,7 @@ void OpenGL::VKNodes::Draw::init_info()
                                                           (access_mask & Anvil::AccessFlagBits::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) ),
                                                           UINT32_MAX); //< in_fs_output_location - irrelevant
                     	
-                    	if (uses_stencil_reads)
+                    if (uses_stencil_reads || uses_stencil_writes)
                     	{
                         	m_info_ptr->inputs.push_back(new_node_io);
                     	}
@@ -633,9 +636,10 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
     /* TODO: Buffer support, texture support .. */
 
     /* TODO: Descriptor sets .. */
-    
     auto uniform_resources_ptr = backend_spirv_manager_ptr->get_uniform_resources(spirv_id);
-    auto descriptor_set_group_ptr = backend_spirv_manager_ptr->get_descriptor_set_group(spirv_id);
+    m_descriptor_set_group_ptr = in_callback_ptr->allocate_descriptor_set_group(backend_spirv_manager_ptr->get_descriptor_set_group(spirv_id));
+    if (!m_descriptor_set_group_ptr) { m_resources_valid = false; return; }
+    auto descriptor_set_group_ptr = m_descriptor_set_group_ptr.get();
     
     if (uniform_resources_ptr->size() > 0)
     {
@@ -662,25 +666,28 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
             					i < current_uniform_resource.samplers.size();
             					i++)
             			{
-            				auto& current_sampler = current_uniform_resource.samplers.at(i);
-            			
-                			auto& image_view_ptr 		= current_sampler.image_view_ptr;
-                			auto& sampler_ptr 			= current_sampler.sampler_ptr;
-                			auto& vk_image_reference_ptr = current_sampler.vk_image_reference_ptr;
-                			
-                			const auto& gl_texture_reference_ptr = current_sampler.gl_texture_reference_ptr;
-                            const auto& gl_texture_creation_time = gl_texture_reference_ptr->get_payload().object_creation_time;
-                            const auto& gl_texture_id            = gl_texture_reference_ptr->get_payload().id;
-                            const auto& gl_texture_snapshot_time = gl_texture_reference_ptr->get_payload().time_marker;
-                            
-                            vk_image_reference_ptr.reset();
-                            vk_image_reference_ptr = backend_image_manager_ptr->acquire_object(gl_texture_id,
-                                                                                                      gl_texture_creation_time,
-                                                                                                      gl_texture_snapshot_time);
-                            vkgl_assert(vk_image_reference_ptr != nullptr);
-                            
-                            image_view_ptr = vk_image_reference_ptr->get_payload().image_view_ptr;
-                            sampler_ptr 	= vk_image_reference_ptr->get_payload().sampler_ptr;
+                        const auto& gl_texture_reference_ptr = m_frontend_context_state_binding_references_ptr->sampled_textures.at(n_uniform_resource).at(i);
+                        if (!gl_texture_reference_ptr) return;
+                        const auto& payload = gl_texture_reference_ptr->get_payload();
+                        auto vk_image_reference_ptr = backend_image_manager_ptr->acquire_object(payload.id, payload.object_creation_time, payload.time_marker);
+                        if (!vk_image_reference_ptr) {
+                            fprintf(stderr, "VKGL draw missing texture id=%u binding=%u element=%d\n", payload.id, n_binding, i);
+                            return;
+                        }
+                        auto image_view_ptr = vk_image_reference_ptr->get_payload().image_view_ptr;
+                        auto sampler_ptr = vk_image_reference_ptr->get_payload().sampler_ptr;
+                        if (!image_view_ptr || !sampler_ptr) return;
+                            Anvil::ImageSubresourceRange sampled_range;
+                            sampled_range.aspect_mask = image_view_ptr->get_create_info_ptr()->get_aspect();
+                            sampled_range.base_array_layer = image_view_ptr->get_create_info_ptr()->get_base_layer();
+                            sampled_range.layer_count = image_view_ptr->get_create_info_ptr()->get_n_layers();
+                            sampled_range.base_mip_level = image_view_ptr->get_create_info_ptr()->get_base_mipmap_level();
+                            sampled_range.level_count = image_view_ptr->get_create_info_ptr()->get_n_mipmaps();
+                            m_info_ptr->inputs.emplace_back(vk_image_reference_ptr.get(), sampled_range,
+                                sampled_range.aspect_mask, Anvil::ImageLayout::GENERAL,
+                                Anvil::PipelineStageFlagBits::VERTEX_SHADER_BIT | Anvil::PipelineStageFlagBits::FRAGMENT_SHADER_BIT,
+                                Anvil::AccessFlagBits::SHADER_READ_BIT, UINT32_MAX);
+                            m_backend_image_reference_ptrs.push_back(std::move(vk_image_reference_ptr));
                 			
             		    	vkgl_assert(image_view_ptr != nullptr);
             		    	vkgl_assert(sampler_ptr 	!= nullptr);
@@ -698,18 +705,24 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
             			
             			sampler_binding_items.clear();
             		}
-            		else
-            		{
-            			continue;
-            		}
-            	}
+                else
+                {
+                    std::vector<Anvil::DescriptorSet::UniformBufferBindingElement> items;
+                    for (const auto& snapshot : m_frontend_context_state_binding_references_ptr->uniform_snapshots.at(n_uniform_resource)) {
+                        if (!snapshot || !snapshot->buffer) return;
+                        items.emplace_back(snapshot->buffer.get(), snapshot->offset, snapshot->bytes.size());
+                    }
+                    descriptor_set_group_ptr->set_binding_array_items(0, n_binding,
+                        Anvil::BindingElementArrayRange(0, items.size()), items.data());
+                }
     		}
     		
+            }
     		m_descriptor_set_ptrs.push_back(descriptor_set_group_ptr->get_descriptor_set(0) );
     		
     		m_descriptor_set_ptrs.at(0)->update();
     }
-    
+    m_resources_valid = true;
 }
 
 void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_buffer_ptr,
@@ -717,6 +730,7 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
                                             IVKFrameGraphNodeCallback* in_graph_callback_ptr) const
 {
     FUN_ENTRY(DEBUG_DEPTH);
+    if (!m_resources_valid) return;
     
     auto                        backend_buffer_manager_ptr   = m_backend_ptr->get_buffer_manager_ptr                                              ();
     Anvil::PipelineID           pipeline_id                  = UINT32_MAX;
@@ -733,12 +747,13 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
     {
         vkgl_assert(program_post_link_data_ptr != nullptr);
 
-        goto end;
+        return;
     }
 
     /* Fetch the GFX pipeline instance we're going to use for the draw call. */
     vkgl_assert(in_inside_renderpass);
 
+    PerfScope profile("draw_record");
     pipeline_id = in_graph_callback_ptr->get_pipeline_id(m_args.mode);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
     vkgl_assert(pipeline_id != UINT32_MAX);
 
@@ -749,8 +764,8 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
         if (!in_graph_callback_ptr->get_bound_pipeline_id(&bound_pipeline_id)                ||
              bound_pipeline_id                                                != pipeline_id)
         {vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
-            in_cmd_buffer_ptr->record_bind_pipeline(Anvil::PipelineBindPoint::GRAPHICS,
-                                                    pipeline_id);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
+            if (!in_cmd_buffer_ptr->record_bind_pipeline(Anvil::PipelineBindPoint::GRAPHICS,
+                                                    pipeline_id)) return;vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
 
             in_graph_callback_ptr->set_bound_pipeline_id(pipeline_id);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
         }
@@ -804,25 +819,30 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
         }
     }
 
+    const bool presenting = m_frontend_context_state_ptr->draw_framebuffer_proxy_reference_ptr->get_payload().id == 0;
+    uint32_t target_width = 0, target_height = 0;
+    if (presenting) {
+        const auto* swapchain = in_graph_callback_ptr->get_acquired_swapchain_reference_raw_ptr()->get_payload().swapchain_ptr;
+        target_width = swapchain->get_width(); target_height = swapchain->get_height();
+    } else {
+        for (const auto& io : m_info_ptr->inputs) {
+            if (io.type == NodeIOType::Image &&
+                (io.image_props.image_layout == Anvil::ImageLayout::COLOR_ATTACHMENT_OPTIMAL ||
+                 io.image_props.image_layout == Anvil::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+                 io.image_props.image_layout == Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)) {
+                const auto* image = io.image_reference_ptr->get_payload().image_ptr;
+                const auto width = std::max(1u, image->get_create_info_ptr()->get_base_mip_width() >> io.image_props.subresource_range.base_mip_level);
+                const auto height = std::max(1u, image->get_create_info_ptr()->get_base_mip_height() >> io.image_props.subresource_range.base_mip_level);
+                target_width = target_width == 0 ? width : std::min(target_width, width);
+                target_height = target_height == 0 ? height : std::min(target_height, height);
+            }
+        }
+    }
     {
         VkRect2D   bound_scissor_state;
-        const bool needs_scissor_state = m_frontend_context_state_ptr->is_scissor_test_enabled;
-        int32_t    ref_data[4];
-
-        if (needs_scissor_state)
-        {
-            ref_data[0] = m_frontend_context_state_ptr->scissor_box[0];
-            ref_data[1] = m_frontend_context_state_ptr->scissor_box[1];
-            ref_data[2] = m_frontend_context_state_ptr->scissor_box[2];
-            ref_data[3] = m_frontend_context_state_ptr->scissor_box[3];
-        }
-        else
-        {
-            ref_data[0] = m_frontend_context_state_ptr->viewport[0];
-            ref_data[1] = m_frontend_context_state_ptr->viewport[1];
-            ref_data[2] = m_frontend_context_state_ptr->viewport[2];
-            ref_data[3] = m_frontend_context_state_ptr->viewport[3];
-        }
+        const auto rect = OpenGL::DrawGeometry::scissor(target_width, target_height, presenting,
+            m_frontend_context_state_ptr->is_scissor_test_enabled, m_frontend_context_state_ptr->scissor_box);
+        const int32_t ref_data[4] = {rect.x, rect.y, static_cast<int32_t>(rect.width), static_cast<int32_t>(rect.height)};
 
         if (!in_graph_callback_ptr->get_bound_dynamic_scissor_state(&bound_scissor_state)                ||
              bound_scissor_state.extent.height                                            != ref_data[3] ||
@@ -947,23 +967,28 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
 
     {
         VkViewport bound_viewport;
+        // Texture row zero represents GL's bottom row. Only presentation flips Y.
+
+        const float viewport_height = m_frontend_context_state_ptr->viewport[3] * (presenting ? -1.f : 1.f);
+        const float viewport_y = OpenGL::DrawGeometry::viewport_y(target_height,
+            m_frontend_context_state_ptr->viewport[1], presenting);
 
         if (!in_graph_callback_ptr->get_bound_dynamic_viewport_state(&bound_viewport)                                                                                              ||
-            bound_viewport.height                                                     != -m_frontend_context_state_ptr->viewport   [3]                                             ||
+            bound_viewport.height                                                     != viewport_height                                                                          ||
             bound_viewport.maxDepth                                                   !=  m_frontend_context_state_ptr->depth_range[1]                                             ||
             bound_viewport.minDepth                                                   !=  m_frontend_context_state_ptr->depth_range[0]                                             ||
             bound_viewport.width                                                      !=  m_frontend_context_state_ptr->viewport   [2]                                             ||
             bound_viewport.x                                                          !=  m_frontend_context_state_ptr->viewport   [0]                                             ||
-            bound_viewport.y                                                          !=  m_frontend_context_state_ptr->viewport   [3] - m_frontend_context_state_ptr->viewport[1])
+            bound_viewport.y                                                          != viewport_y)
         {
             VkViewport viewport;
 
-            viewport.height   = -m_frontend_context_state_ptr->viewport   [3];
+            viewport.height   = viewport_height;
             viewport.maxDepth =  m_frontend_context_state_ptr->depth_range[1];
             viewport.minDepth =  m_frontend_context_state_ptr->depth_range[0];
             viewport.width    =  m_frontend_context_state_ptr->viewport   [2];
             viewport.x        =  m_frontend_context_state_ptr->viewport   [0];
-            viewport.y        =  m_frontend_context_state_ptr->viewport   [3] - m_frontend_context_state_ptr->viewport[1];
+            viewport.y        = viewport_y;
 
             in_cmd_buffer_ptr->record_set_viewport(0, /* in_first_viewport */
                                                    1, /* in_viewport_count */
@@ -1007,7 +1032,7 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
 
         for (const auto& current_active_attribute : program_post_link_data_ptr->active_attributes)
         {
-            OpenGL::VKBufferReferenceUniquePtr backend_buffer_reference_ptr;
+            const auto& backend_buffer_reference_ptr = m_owned_buffer_reference_ptrs.at(current_active_attribute.location);
             const auto&                        current_active_attribute_location = current_active_attribute.location;
             const auto&                        vaa_props                        = vao_state_ptr->vertex_attribute_arrays.at(current_active_attribute_location);
 
@@ -1017,21 +1042,16 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
                 continue;
             }
 
-            backend_buffer_reference_ptr = backend_buffer_manager_ptr->acquire_object(vaa_props.buffer_binding_ptr->get_payload().id,
-                                                                                      vaa_props.buffer_binding_ptr->get_payload().object_creation_time,
-                                                                                      vaa_props.buffer_binding_ptr->get_payload().time_marker);
-
             vkgl_assert(backend_buffer_reference_ptr != nullptr);
 
             buffer_ptrs   [current_active_attribute_location] = backend_buffer_reference_ptr->get_payload().buffer_ptr;
             buffer_offsets[current_active_attribute_location] = reinterpret_cast<VkDeviceSize>(vaa_props.pointer);
+            // Locations may have gaps; Vulkan does not accept null vertex buffers here.
+            in_cmd_buffer_ptr->record_bind_vertex_buffers(current_active_attribute_location, 1,
+                &buffer_ptrs[current_active_attribute_location], &buffer_offsets[current_active_attribute_location]);
         }
 vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
         /* TODO: Use a non-zero start binding index whenever possible */
-        in_cmd_buffer_ptr->record_bind_vertex_buffers(0, /* in_start_binding */
-                                                      program_post_link_data_ptr->max_active_attribute_location + 1, /* in_binding_count */
-                                                      buffer_ptrs,
-                                                      buffer_offsets);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
 
         if (m_args.index_data_type != OpenGL::DrawCallIndexType::Unknown)
         {

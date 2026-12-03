@@ -147,6 +147,9 @@ namespace OpenGL
     enum class BufferProperty
     {
         Buffer_Access,
+        Buffer_Access_Flags,
+        Buffer_Map_Length,
+        Buffer_Map_Offset,
         Buffer_Mapped,
         Buffer_Size,
         Buffer_Usage,

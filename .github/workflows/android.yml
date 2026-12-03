@@ -1,22 +1,22 @@
 name: Android
-on: [push]
+on: [push, pull_request, workflow_dispatch]
 jobs:
   build:
-    name: NDK-R22b
-    runs-on: ubuntu-20.04
+    name: Android ARM64 (NDK r29)
+    runs-on: ubuntu-24.04
     steps:
-      - name: Setup Android NDK R22b
+      - uses: actions/checkout@v4
+      - name: Setup Android NDK r29
         uses: nttld/setup-ndk@v1
         id: setup-ndk
         with:
-          ndk-version: r22b
+          ndk-version: r29
           add-to-path: true
-      - uses: actions/checkout@v2
       - name: Build
         run: |
-          $ANDROID_NDK_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk
+          ${{ steps.setup-ndk.outputs.ndk-path }}/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk -j2
       - name: Upload
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@v4
         with:
           name: VKGL
           path: libs/*

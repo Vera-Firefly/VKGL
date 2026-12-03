@@ -18,6 +18,7 @@
 #include "OpenGL/frontend/gl_state_manager.h"
 #include "OpenGL/frontend/gl_buffer_manager.h"
 #include "OpenGL/utils_enum.h"
+#include "OpenGL/shader_source.h"
 #include "vkgl_limits.h"
 
 #include <regex>
@@ -115,13 +116,13 @@ void OpenGL::VKSPIRVManager::compile_shader(ShaderData* in_shader_data_ptr)
 
     patch_glsl_code(in_shader_data_ptr,
                     glsl_code);
+    // Vulkan GLSL names the vertex and instance built-ins differently.
+    glsl_code = std::regex_replace(glsl_code, std::regex("\\bgl_VertexID\\b"), "gl_VertexIndex");
+    glsl_code = std::regex_replace(glsl_code, std::regex("\\bgl_InstanceID\\b"), "gl_InstanceIndex");
 
-    {
-        const char* glsl_code_raw_ptr = glsl_code.c_str();
-
-        glslang_shader_ptr->setStrings(&glsl_code_raw_ptr,
-                                       1); /* in_n */
-    }
+    // glslang retains the string pointer array until parse() returns.
+    const char* glsl_code_raw_ptr = glsl_code.c_str();
+    glslang_shader_ptr->setStrings(&glsl_code_raw_ptr, 1);
 
     glslang_shader_ptr->setEntryPoint				(sm_entrypoint_name);
     glslang_shader_ptr->setSourceEntryPoint			(sm_entrypoint_name);
@@ -245,6 +246,9 @@ OpenGL::PostLinkDataUniquePtr OpenGL::VKSPIRVManager::create_post_link_data(cons
     {
         const auto                        live_attribute_name_ptr = in_program_data_ptr->getAttributeName (n_live_attribute);
         const auto                        live_attribute_type_ptr = in_program_data_ptr->getAttributeTType(n_live_attribute);
+        // Built-ins (for example gl_VertexIndex) have no vertex buffer location.
+        if (live_attribute_type_ptr->getQualifier().builtIn != glslang::EbvNone)
+            continue;
         OpenGL::ActiveAttributeProperties live_attribute_props;
 
         live_attribute_props.location = live_attribute_type_ptr->getQualifier().layoutLocation;
@@ -266,7 +270,7 @@ vkgl_printf("live_attribute_props.name = %s", live_attribute_props.name.c_str() 
 
         result_ptr->active_attributes.push_back(live_attribute_props);
 
-        if (n_live_attribute == 0)
+        if (result_ptr->active_attributes.size() == 1)
         {
             result_ptr->max_active_attribute_location = live_attribute_props.location;
         }
@@ -928,6 +932,7 @@ void OpenGL::VKSPIRVManager::link_program(ProgramData* in_program_data_ptr)
     
     /* NOTE: This function is called back from one of the backend thread pool's threads */
     auto                               frontend_program_manager_ptr = m_frontend_ptr->get_program_manager_ptr();
+    std::vector<std::unique_ptr<ShaderData>> link_shaders;
     std::unique_ptr<glslang::TProgram> glslang_program_ptr;
     const auto                         program_id                   = in_program_data_ptr->program_reference_ptr->get_payload().id;
     const auto                         program_time_marker          = in_program_data_ptr->program_reference_ptr->get_payload().time_marker;
@@ -935,9 +940,13 @@ void OpenGL::VKSPIRVManager::link_program(ProgramData* in_program_data_ptr)
     glslang_program_ptr.reset(new glslang::TProgram() );
     vkgl_assert(glslang_program_ptr!= nullptr);
 
-    for (const auto& current_shader_data_ptr : in_program_data_ptr->shader_ptrs)
+    // glslang linking mutates shader intermediates. Cached shaders can be reused
+    // by several GL programs, so each link needs its own trees and allocator pools.
+    for (const auto& shader : in_program_data_ptr->shader_ptrs)
     {
-        glslang_program_ptr->addShader(current_shader_data_ptr->glslang_shader_ptr.get() );
+        link_shaders.emplace_back(new ShaderData(shader->id, shader->type, shader->glsl));
+        compile_shader(link_shaders.back().get());
+        glslang_program_ptr->addShader(link_shaders.back()->glslang_shader_ptr.get());
     }
 
     /* NOTE: We do not support predefined bindings & locations specified via GL API calls just yet. */
@@ -955,7 +964,20 @@ void OpenGL::VKSPIRVManager::link_program(ProgramData* in_program_data_ptr)
             vkgl_assert_fail();
         }
 
-        vkgl_assert(attribute_location_bindings_ptr->size () == 0); /* TODO */
+        struct AttributeLocations : glslang::TIntermTraverser {
+            const OpenGL::AttributeLocationBindingMap& bindings;
+            AttributeLocations(const OpenGL::AttributeLocationBindingMap& map) : bindings(map) {}
+            void visitSymbol(glslang::TIntermSymbol* symbol) override {
+                auto& qualifier = symbol->getWritableType().getQualifier();
+                if (qualifier.storage != glslang::EvqVaryingIn) return;
+                auto it = bindings.find(symbol->getName().c_str());
+                if (it != bindings.end() && !qualifier.hasLocation()) qualifier.layoutLocation = it->second;
+            }
+        } locations(*attribute_location_bindings_ptr);
+        for (auto& shader : link_shaders) {
+            if (shader->type == OpenGL::ShaderType::Vertex && shader->compilation_status)
+                shader->glslang_shader_ptr->getIntermediate()->getTreeRoot()->traverse(&locations);
+        }
         vkgl_assert(frag_data_location_mappings_ptr->size () == 0); /* TODO */
         vkgl_assert(ub_index_to_binding_mappings_ptr->size() == 0); /* TODO */
     }
@@ -968,6 +990,28 @@ void OpenGL::VKSPIRVManager::link_program(ProgramData* in_program_data_ptr)
 		restore_glsl_symbol_names(in_program_data_ptr->link_log);
 	}
 vkgl_printf(">>>>LINK_LOG>>>>\n%s\n>>>>>>>>", in_program_data_ptr->link_log.c_str() );
+    // The default mapper allocates bindings separately for each stage. Give
+    // resources one program-wide namespace before mapping stage interfaces.
+    struct ResourceBindings : glslang::TIntermTraverser {
+        std::map<std::string, uint32_t> bindings;
+        bool assign = false;
+        void visitSymbol(glslang::TIntermSymbol* symbol) override {
+            auto& type = symbol->getWritableType();
+            auto& qualifier = type.getQualifier();
+            if (qualifier.storage != glslang::EvqUniform) return;
+            if (type.getBasicType() != glslang::EbtSampler && type.getBasicType() != glslang::EbtBlock) return;
+            const std::string name = type.getBasicType() == glslang::EbtBlock ? type.getTypeName().c_str() : symbol->getName().c_str();
+            if (assign) { qualifier.layoutSet = 0; qualifier.layoutBinding = bindings.at(name); }
+            else bindings.emplace(name, 0);
+        }
+    } resources;
+    for (const auto& shader : link_shaders)
+        glslang_program_ptr->getIntermediate(OpenGL::Utils::get_sh_language_for_opengl_shader_type(shader->type))->getTreeRoot()->traverse(&resources);
+    uint32_t resource_binding = 0;
+    for (auto& binding : resources.bindings) binding.second = resource_binding++;
+    resources.assign = true;
+    for (const auto& shader : link_shaders)
+        glslang_program_ptr->getIntermediate(OpenGL::Utils::get_sh_language_for_opengl_shader_type(shader->type))->getTreeRoot()->traverse(&resources);
     if (!glslang_program_ptr->mapIO(nullptr, 
     									nullptr) ) //< TODO: Need to use app-specified data here
     {
@@ -1051,6 +1095,8 @@ vkgl_printf(">>>>LINK_LOG>>>>\n%s\n>>>>>>>>", in_program_data_ptr->link_log.c_st
     in_program_data_ptr->need_rebuild_uniform_resources = true;
 
     /* All done, signal the fence we're done */
+    glslang_program_ptr.reset();
+    link_shaders.clear();
     in_program_data_ptr->link_task_fence_ptr->signal();
 
     /* NOTE: We do NOT cache the TProgram instance. It's not going to be needed afterwards */
@@ -1160,6 +1206,11 @@ void OpenGL::VKSPIRVManager::patch_glsl_code(const ShaderData* in_shader_data_pt
         auto& type = in_shader_data_ptr->type;
         auto& source = inout_glsl_code;
         
+        // Core shaders must not acquire unused compatibility varyings: their implicit
+        // locations can collide with the application's explicitly located interfaces.
+        const bool compatibility = std::regex_search(source, std::regex(
+            "\\b(gl_(ModelView\\w*|Projection\\w*|NormalMatrix|TextureMatrix\\w*|Light\\w*|Front\\w*|Back\\w*|Fog\\w*|Color|SecondaryColor|Vertex|MultiTexCoord[0-7]|TexCoord|ClipVertex)|ftransform)\\b"));
+
         struct shaderVersion
         {
         	const char * const version =
@@ -1366,7 +1417,7 @@ void OpenGL::VKSPIRVManager::patch_glsl_code(const ShaderData* in_shader_data_pt
                 }
                 
                 {
-                    if (type == OpenGL::ShaderType::Vertex)
+                    if (compatibility && type == OpenGL::ShaderType::Vertex)
                     {
                     	sourceHeader += std::string(shaderCompatibilityAttributes);
                     }
@@ -1390,12 +1441,12 @@ void OpenGL::VKSPIRVManager::patch_glsl_code(const ShaderData* in_shader_data_pt
                 }
                 
                 {
-                    sourceHeader += std::string(shaderCompatibilityUniforms);
-                    sourceHeader += std::string(shaderCompatibilityVaryings);
+                    if (compatibility) sourceHeader += std::string(shaderCompatibilityUniforms);
+                    if (compatibility) sourceHeader += std::string(shaderCompatibilityVaryings);
                 }
                 
                 {
-                    if (type == OpenGL::ShaderType::Vertex)
+                    if (compatibility && type == OpenGL::ShaderType::Vertex)
                     {
                         sourceHeader += std::string(shaderCompatibilityVertexFunctions);
                     }
@@ -1431,12 +1482,7 @@ void OpenGL::VKSPIRVManager::patch_glsl_code(const ShaderData* in_shader_data_pt
             {
                 /* convert GL to Vulkan depth range */
                 {
-                    // Find last "}"
-                    size_t pos = source.rfind("}");
-                
-                    std::string GlToVkDepthRangeConversion = std::string("    gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;" "\n");
-                    source.insert(pos,
-                    			GlToVkDepthRangeConversion);
+                    OpenGL::ShaderSource::convert_vertex_depth(source);
                 }
             }
         }
@@ -1588,7 +1634,7 @@ void OpenGL::VKSPIRVManager::patch_glsl_code(const ShaderData* in_shader_data_pt
             							std::regex("(([^\\w]))((gl_Normal))"),
             							"$2vkgl_$4"); // gl_Normal => vkgl_gl_Normal
             	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_Vertex))"),
+                                std::regex("(([^\\w]))((gl_Vertex))\\b"),
             							"$2vkgl_$4"); // gl_Vertex => vkgl_gl_Vertex
             	source = regex_replace(source,
             							std::regex("(([^\\w]))((gl_MultiTexCoord0))"),
@@ -1698,12 +1744,8 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
     
 	bool result = false;
 	
-	m_mutex.lock_shared();
+	m_mutex.lock_unique();
 	{
-        auto 		frontend_state_manager_ptr = m_frontend_ptr->get_state_manager_ptr();
-        auto 		frontend_buffer_manager_ptr = m_frontend_ptr->get_buffer_manager_ptr();
-    	vkgl_assert(frontend_state_manager_ptr != nullptr);
-    	vkgl_assert(frontend_buffer_manager_ptr != nullptr);
     	
     	OpenGL::VKSPIRVManager::ProgramData* program_data_ptr 	= nullptr;
     	std::vector<OpenGL::UniformResource>* uniform_resources_ptr = nullptr;
@@ -1730,13 +1772,13 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
             	vkgl_assert(uniform_resources_ptr != nullptr);
             	vkgl_assert(in_post_link_data_ptr != nullptr);
             	
-            	uint32_t n_bindings = 0;
+             uint32_t n_bindings = 0;
             	{
             		for (auto& current_active_uniform : in_post_link_data_ptr->active_uniforms)
             		{
             			if (current_active_uniform.binding_point >= 0)
             			{
-            				n_bindings ++;
+                        n_bindings = std::max(n_bindings, static_cast<uint32_t>(current_active_uniform.binding_point + 1));
             			}
             			else if (current_active_uniform.uniform_block_index >= 0)
             			{
@@ -1744,7 +1786,7 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
             				
             				if (current_active_uniform_block.binding_point >= 0)
                 			{
-                				n_bindings ++;
+                            n_bindings = std::max(n_bindings, current_active_uniform_block.binding_point + 1);
                 			}
                 		}
                 	}
@@ -1840,39 +1882,14 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
                     			
                     			new_buffer.buffer_offset 			= current_active_uniform.offset;
                     			new_buffer.buffer_elements_num 	= current_active_uniform.size;
-                    			new_buffer.buffer_element_size 	= OpenGL::Utils::get_n_bytes_for_variable_type(type);
+                                new_buffer.buffer_element_size 	= OpenGL::Utils::get_n_bytes_for_variable_type(current_active_uniform.type);
                     		}
                 			
-                			/* Create buffer for the default uniform block. */
-                			if (new_buffer_block.is_default_uniform_buffer)
-                			{vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
-                			vkgl_printf("buffer_size = %d", buffer_size);
-                            	GLuint new_gl_uniform_buffer 	= 0;
-                            	GLuint previous_gl_uniform_buffer = 0;
-                            	if (frontend_state_manager_ptr->get_bound_buffer_object(OpenGL::BufferTarget::Uniform_Buffer) != nullptr)
-                            	{
-                            		previous_gl_uniform_buffer = frontend_state_manager_ptr->get_bound_buffer_object(OpenGL::BufferTarget::Uniform_Buffer)->get_payload().id;
-                            	}
-                            	
-                            	{
-                            	    glGenBuffers(1,
-                            	    			&new_gl_uniform_buffer);
-            		
-                            		glBindBuffer(GL_UNIFORM_BUFFER,
-                            					new_gl_uniform_buffer);
-                            		
-                            		glBufferData(GL_UNIFORM_BUFFER,
-                        						buffer_size,
-                        						nullptr,
-                        						GL_DYNAMIC_DRAW);
-                            		
-                            		glBindBuffer(GL_UNIFORM_BUFFER,
-                            					previous_gl_uniform_buffer);
-                            	}
-                            	
-                            	new_buffer_block.gl_buffer_reference_ptr = frontend_buffer_manager_ptr->acquire_current_latest_snapshot_reference(new_gl_uniform_buffer);
-                            	vkgl_assert(new_buffer_block.gl_buffer_reference_ptr != nullptr);
-                			}
+                    if (new_buffer_block.is_default_uniform_buffer)
+                    {
+                        new_buffer_block.snapshot = std::make_shared<OpenGL::UniformBufferSnapshot>();
+                        new_buffer_block.snapshot->bytes.resize(buffer_size, 0);
+                    }
                 			else
                 			{
                 				vkgl_not_implemented();
@@ -1933,73 +1950,7 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
                                                                   ds_create_info_ptrs);
         		}
         		
-        		{
-        		    auto                               								backend_buffer_manager_ptr   = m_backend_ptr->get_buffer_manager_ptr();
-                	std::vector<Anvil::DescriptorSet::UniformBufferBindingElement> buffer_binding_items;
-                	
-                	for (uint32_t n_uniform_resource = 0;
-                				n_uniform_resource < uniform_resources_ptr->size();
-                				++n_uniform_resource)
-                	{
-                		auto& current_uniform_resource = uniform_resources_ptr->at(n_uniform_resource);
-                		
-                		auto& is_sampler = current_uniform_resource.is_sampler;
-                		auto& n_binding = current_uniform_resource.binding;
-                		
-                		if (n_binding == UINT_MAX)
-                		{
-                    		continue;
-                		}
-                		
-                		if (is_sampler)
-                		{
-                			continue;
-                		}
-                		else
-                		{
-                			for (int i = 0;
-                					i < current_uniform_resource.buffer_blocks.size();
-                					i++)
-                			{
-                            	auto& current_buffer_block = current_uniform_resource.buffer_blocks.at(i);
-                                vkgl_assert(current_buffer_block.gl_buffer_reference_ptr != nullptr);
-                                
-                                auto& backend_buffer_reference_ptr = current_buffer_block.vk_buffer_reference_ptr;
-                                auto& buffer_ptr 					= current_buffer_block.buffer_ptr;
-                		    	auto buffer_size 					= 0;
-                		    	auto buffer_offset 					= UINT_MAX;
-                                
-                                const auto& frontend_buffer_creation_time = current_buffer_block.gl_buffer_reference_ptr->get_payload().object_creation_time;
-                                const auto& frontend_buffer_id            = current_buffer_block.gl_buffer_reference_ptr->get_payload().id;
-                                const auto& frontend_buffer_snapshot_time = current_buffer_block.gl_buffer_reference_ptr->get_payload().time_marker;
-                            
-                                backend_buffer_reference_ptr = backend_buffer_manager_ptr->acquire_object(frontend_buffer_id,
-                                                                                                          frontend_buffer_creation_time,
-                                                                                                          frontend_buffer_snapshot_time);
-                        
-                                vkgl_assert(backend_buffer_reference_ptr != nullptr);
-                                
-                                buffer_ptr 				= backend_buffer_reference_ptr->get_payload().buffer_ptr;
-                		    	vkgl_assert(buffer_ptr != nullptr);
-                		    	buffer_size 			= buffer_ptr->get_create_info_ptr()->get_size();
-                		    	buffer_offset 			= buffer_size * i;
-                		    	
-                		    	buffer_binding_items.push_back(Anvil::DescriptorSet::UniformBufferBindingElement(buffer_ptr,
-                                                                                                                     buffer_offset,
-                                                                                                                     buffer_size) );
-            		    	}
-            		    	
-                			dsg_ptr->set_binding_array_items(0, /* in_n_set */
-                												n_binding,
-                												Anvil::BindingElementArrayRange(0,
-                																			buffer_binding_items.size() ),
-                												buffer_binding_items.data() );
-                			
-                			buffer_binding_items.clear();
-                		}
-                	}
-        		}
-        		
+
         		program_data_ptr->descriptor_set_group_ptr.reset();
         		program_data_ptr->descriptor_set_group_ptr = std::move(dsg_ptr);
         	}
@@ -2007,10 +1958,9 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
         	program_data_ptr->need_rebuild_uniform_resources = false;
     	}
 	}
-	m_mutex.unlock_shared();
-	
 	result = true;
 end:
+    m_mutex.unlock_unique();
 	return result;
 }
 
@@ -2126,6 +2076,7 @@ OpenGL::SPIRVBlobID OpenGL::VKSPIRVManager::register_program(OpenGL::GLProgramRe
             vkgl_assert(program_data_ptr != nullptr);
 
             program_data_raw_ptr                                                                                          = program_data_ptr.get();
+            result = new_blob_id;
             m_program_reference_to_program_data_map[std::pair<GLuint, OpenGL::TimeMarker>(program_id, program_timestamp)] = program_data_raw_ptr;
             m_spirv_blob_id_to_program_data_map    [new_blob_id]                                                          = std::move(program_data_ptr);
 

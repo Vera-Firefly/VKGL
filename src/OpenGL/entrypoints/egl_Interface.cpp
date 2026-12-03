@@ -8,6 +8,7 @@
 #include "OpenGL/context.h"
 #include "OpenGL/globals.h"
 #include "OpenGL/backend/vk_backend.h"
+#include "Anvil/include/wrappers/swapchain.h"
 
 
 void* 	create_vk_surface_swapchain 	(void *vk_backend, void *window);
@@ -66,7 +67,7 @@ void* 	create_vk_surface_swapchain  	(void *vk_backend, void *window)
 	
 	auto result = vk_swapchain_manager_ptr->acquire_swapchain(tot_time_marker);
 	
-	return nullptr;
+	return result ? result->get_payload().swapchain_ptr : nullptr;
 }
 
 void 	recreate_vk_surface_swapchain  	(void *vk_backend, void *window)
@@ -91,12 +92,15 @@ void 	destroy_vk_surface_swapchain  (void *vk_backend, void *window)
 	
 	auto vk_swapchain_manager_ptr = static_cast<OpenGL::IBackend*>(vk_backend_p)->get_swapchain_manager_ptr();
 	
+	vk_swapchain_manager_ptr->release_surface();
 }
 
 void* 	create_vk_backend  		(void *wsi_context)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
+	static std::once_flag logger_once;
+	std::call_once(logger_once, [] { VKGL::Logger::init(); });
 	CONV_IWSI_CONTEXT(wsi_context_p, wsi_context)
 	
 	OpenGL::VKBackendUniquePtr m_vk_backend_p = OpenGL::VKBackend::create(wsi_context_p);

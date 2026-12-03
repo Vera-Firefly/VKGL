@@ -473,15 +473,14 @@ void OpenGL::VKNodes::Clear::record_commands(Anvil::CommandBufferBase*  in_cmd_b
     /* TODO */
     vkgl_assert(!in_inside_renderpass);
 
-    auto swapchain_reference_ptr = in_graph_callback_ptr->get_acquired_swapchain_reference_raw_ptr();
-    vkgl_assert(swapchain_reference_ptr != nullptr);
-
     for (auto& current_output : m_info_ptr->outputs)
     {
         switch (current_output.type)
         {
             case OpenGL::NodeIOType::Swapchain_Image:
             {
+                auto swapchain_reference_ptr = in_graph_callback_ptr->get_acquired_swapchain_reference_raw_ptr();
+                vkgl_assert(swapchain_reference_ptr != nullptr);
                 Anvil::ImageSubresourceRange subresource_range;
                 const auto                   swapchain_image_index = in_graph_callback_ptr->get_acquired_swapchain_image_index();
                 const auto                   color_image_ptr             = swapchain_reference_ptr->get_payload().swapchain_ptr->get_image(swapchain_image_index);
@@ -489,7 +488,6 @@ void OpenGL::VKNodes::Clear::record_commands(Anvil::CommandBufferBase*  in_cmd_b
                                                                                                                swapchain_image_index);
 
                 vkgl_assert(color_image_ptr != nullptr);
-                vkgl_assert(ds_image_ptr != nullptr);
 
                 /* Prepare subresource range struct.
                  *
@@ -503,6 +501,7 @@ void OpenGL::VKNodes::Clear::record_commands(Anvil::CommandBufferBase*  in_cmd_b
 
                 if ((current_output.swapchain_image_props.aspects_touched & Anvil::ImageAspectFlagBits::COLOR_BIT) != 0)
                 {
+                    subresource_range.aspect_mask = Anvil::ImageAspectFlagBits::COLOR_BIT;
                     VkClearColorValue clear_color_value;
 
                     /* Prepare clear color struct.. */
@@ -522,7 +521,10 @@ void OpenGL::VKNodes::Clear::record_commands(Anvil::CommandBufferBase*  in_cmd_b
                 if ((current_output.swapchain_image_props.aspects_touched & Anvil::ImageAspectFlagBits::DEPTH_BIT)   != 0 ||
                     (current_output.swapchain_image_props.aspects_touched & Anvil::ImageAspectFlagBits::STENCIL_BIT) != 0)
                 {
-                    VkClearDepthStencilValue clear_ds_value;
+                    if (!ds_image_ptr) break;
+                    subresource_range.aspect_mask = current_output.swapchain_image_props.aspects_touched &
+                        (Anvil::ImageAspectFlagBits::DEPTH_BIT | Anvil::ImageAspectFlagBits::STENCIL_BIT);
+                    VkClearDepthStencilValue clear_ds_value{};
 
                     if ((current_output.swapchain_image_props.aspects_touched & Anvil::ImageAspectFlagBits::DEPTH_BIT) != 0)
                     {

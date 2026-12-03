@@ -161,6 +161,9 @@ OpenGL::BufferProperty OpenGL::Utils::get_buffer_property_for_gl_enum(const GLen
     switch (in_enum)
     {
         case GL_BUFFER_ACCESS: result = OpenGL::BufferProperty::Buffer_Access; break;
+        case GL_BUFFER_ACCESS_FLAGS: result = OpenGL::BufferProperty::Buffer_Access_Flags; break;
+        case GL_BUFFER_MAP_LENGTH: result = OpenGL::BufferProperty::Buffer_Map_Length; break;
+        case GL_BUFFER_MAP_OFFSET: result = OpenGL::BufferProperty::Buffer_Map_Offset; break;
         case GL_BUFFER_MAPPED: result = OpenGL::BufferProperty::Buffer_Mapped; break;
         case GL_BUFFER_SIZE:   result = OpenGL::BufferProperty::Buffer_Size;   break;
         case GL_BUFFER_USAGE:  result = OpenGL::BufferProperty::Buffer_Usage;  break;
@@ -1138,6 +1141,9 @@ GLenum OpenGL::Utils::get_gl_enum_for_buffer_property(const OpenGL::BufferProper
     switch (in_property)
     {
         case OpenGL::BufferProperty::Buffer_Access: result = GL_BUFFER_ACCESS; break;
+        case OpenGL::BufferProperty::Buffer_Access_Flags: result = GL_BUFFER_ACCESS_FLAGS; break;
+        case OpenGL::BufferProperty::Buffer_Map_Length: result = GL_BUFFER_MAP_LENGTH; break;
+        case OpenGL::BufferProperty::Buffer_Map_Offset: result = GL_BUFFER_MAP_OFFSET; break;
         case OpenGL::BufferProperty::Buffer_Mapped: result = GL_BUFFER_MAPPED; break;
         case OpenGL::BufferProperty::Buffer_Size:   result = GL_BUFFER_SIZE;   break;
         case OpenGL::BufferProperty::Buffer_Usage:  result = GL_BUFFER_USAGE;  break;
@@ -3110,6 +3116,7 @@ OpenGL::InternalFormat OpenGL::Utils::get_internal_format_for_gl_enum(const GLen
         case GL_RGBA:            result = OpenGL::InternalFormat::RGBA;            break;
 
         /* Sized internal formats */
+        case GL_DEPTH_COMPONENT32: result = OpenGL::InternalFormat::Depth_Component32; break;
         case GL_DEPTH_COMPONENT32F: result = OpenGL::InternalFormat::Depth_Component32_Float; break;
         case GL_DEPTH_COMPONENT24: result = OpenGL::InternalFormat::Depth_Component24; break;
         case GL_DEPTH_COMPONENT16: result = OpenGL::InternalFormat::Depth_Component16; break;

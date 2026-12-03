@@ -8,6 +8,7 @@
 #include "OpenGL/backend/vk_swapchain_manager.h"
 #include "OpenGL/backend/vk_utils.h"
 #include "OpenGL/backend/nodes/vk_present_swapchain_image_node.h"
+#include "OpenGL/perf_scope.h"
 
 
 OpenGL::VKNodes::PresentSwapchainImage::PresentSwapchainImage(const IContextObjectManagers* in_frontend_ptr,
@@ -63,6 +64,7 @@ OpenGL::VKFrameGraphNodeUniquePtr OpenGL::VKNodes::PresentSwapchainImage::create
 void OpenGL::VKNodes::PresentSwapchainImage::execute_cpu_side(IVKFrameGraphNodeCallback* in_callback_ptr)
 {
     FUN_ENTRY(DEBUG_DEPTH);
+    PerfScope profile("queue_present");
     
     auto                               device_ptr               = m_backend_ptr->get_device_ptr();
     uint32_t                           n_wait_sems              = 0;
@@ -74,6 +76,7 @@ void OpenGL::VKNodes::PresentSwapchainImage::execute_cpu_side(IVKFrameGraphNodeC
     const Anvil::PipelineStageFlags*   wait_sem_stage_masks_ptr = nullptr;
 
     vkgl_assert(queue_ptr != nullptr);
+    in_callback_ptr->set_present_queue(queue_ptr);
 
     /* Retrieve wait semaphores we need to wait upon prior to submitting a presentation request */
     if (!in_callback_ptr->get_wait_sems(&n_wait_sems,

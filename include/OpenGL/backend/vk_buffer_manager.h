@@ -38,10 +38,10 @@ namespace OpenGL
         /* Private type definitions */
         typedef struct BufferProps
         {
-            Anvil::BufferUniquePtr                  buffer_ptr;
+            std::shared_ptr<Anvil::Buffer>          buffer_ptr;
             std::vector<OpenGL::VKBufferReference*> reference_ptrs;
 
-            BufferProps(Anvil::BufferUniquePtr in_buffer_ptr)
+            BufferProps(std::shared_ptr<Anvil::Buffer> in_buffer_ptr)
                 :buffer_ptr(std::move(in_buffer_ptr) )
             {
                 /* Stub */

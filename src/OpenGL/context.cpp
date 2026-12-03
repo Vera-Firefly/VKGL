@@ -6,6 +6,7 @@
 #include "Common/types.h"
 #include "OpenGL/types.h"
 #include "OpenGL/context.h"
+#include "OpenGL/uniform_data.h"
 #include "OpenGL/frontend/gl_buffer_manager.h"
 #include "OpenGL/frontend/gl_program_manager.h"
 #include "OpenGL/frontend/gl_reference.h"
@@ -19,6 +20,7 @@
 #include "OpenGL/backend/vk_framebuffer_manager.h"
 #include "OpenGL/backend/vk_image_manager.h"
 #include "OpenGL/utils_enum.h"
+#include "OpenGL/frontend/gl_formats.h"
 /*
 #include "OpenGL/entrypoints/GL1.0/gl_blend_func.h"
 #include "OpenGL/entrypoints/GL1.0/gl_clear.h"
@@ -472,13 +474,14 @@ OpenGL::Context::~Context()
     
     m_gl_state_manager_ptr.reset();
 
-    m_gl_buffer_manager_ptr.reset      ();
+    // VAOs retain buffer snapshots; release them while the buffer manager lives.
+    m_gl_vao_manager_ptr.reset         ();
     m_gl_framebuffer_manager_ptr.reset ();
     m_gl_program_manager_ptr.reset     ();
+    m_gl_buffer_manager_ptr.reset      ();
     m_gl_renderbuffer_manager_ptr.reset();
     m_gl_shader_manager_ptr.reset      ();
     m_gl_texture_manager_ptr.reset     ();
-    m_gl_vao_manager_ptr.reset         ();
 
     /* Stub */
 }
@@ -851,9 +854,70 @@ void OpenGL::Context::buffer_sub_data(const OpenGL::BufferTarget& in_target,
 
 OpenGL::FramebufferStatus OpenGL::Context::check_framebuffer_status(const OpenGL::FramebufferTarget& in_target) const
 {
-    vkgl_not_implemented();
-
-    return OpenGL::FramebufferStatus::Complete;
+    const auto binding = m_gl_state_manager_ptr->get_bound_framebuffer_object(in_target);
+    if (!binding || binding->get_payload().id == 0) return FramebufferStatus::Complete;
+    const auto* state = m_gl_framebuffer_manager_ptr->get_framebuffer_state(binding->get_payload().id, nullptr);
+    if (!state) return FramebufferStatus::Undefined;
+    int samples = -1;
+    bool any = false;
+    auto validate = [&](const FramebufferAttachmentPointState& attachment, bool depth, bool stencil) {
+        if (attachment.type == FramebufferAttachmentObjectType::None) return FramebufferStatus::Complete;
+        any = true;
+        uint32_t width = 0, height = 0, count = 0;
+        InternalFormat format = InternalFormat::Unknown;
+        if (attachment.renderbuffer_reference_ptr) {
+            const RenderbufferState* rb = nullptr;
+            m_gl_renderbuffer_manager_ptr->get_renderbuffer_state_ptr(attachment.renderbuffer_reference_ptr->get_payload().id, nullptr, &rb);
+            if (!rb) return FramebufferStatus::Incomplete_Attachment;
+            width = rb->width; height = rb->height; count = rb->samples; format = rb->internal_format;
+        } else if (attachment.texture_reference_ptr) {
+            const auto id = attachment.texture_reference_ptr->get_payload().id;
+            const std::vector<TextureMipStateUniquePtr>* mips = nullptr;
+            m_gl_texture_manager_ptr->get_texture_mip_state_ptr(id, nullptr, nullptr, &mips);
+            if (!mips || attachment.texture_level >= mips->size() || !mips->at(attachment.texture_level))
+                return FramebufferStatus::Incomplete_Attachment;
+            const auto& mip = *mips->at(attachment.texture_level);
+            width = mip.width; height = mip.height; count = mip.samples; format = mip.internal_format;
+            TextureTarget target;
+            m_gl_texture_manager_ptr->get_texture_target(id, &target);
+            if (target != TextureTarget::_2D && target != TextureTarget::Rectangle) return FramebufferStatus::Unsupported;
+        } else return FramebufferStatus::Incomplete_Attachment;
+        if (!width || !height || format == InternalFormat::Unknown) return FramebufferStatus::Incomplete_Attachment;
+        if (attachment.layered) return FramebufferStatus::Unsupported;
+        if (GLFormats::is_base_internal_format(format)) format = GLFormats::choose_sized_internal_format_for_base_internal_format(format);
+        if (GLFormats::is_compressed_internal_format(format)) return FramebufferStatus::Incomplete_Attachment;
+        uint32_t rgba[4] = {}, ds[2] = {}, shared = 0;
+        GLFormats::get_per_component_bit_size_for_sized_internal_format(format, rgba, ds, &shared);
+        if ((depth && !ds[0]) || (stencil && !ds[1]) || (!depth && !stencil && (ds[0] || ds[1])))
+            return FramebufferStatus::Incomplete_Attachment;
+        count = std::max(1u, count);
+        if (samples >= 0 && uint32_t(samples) != count) return FramebufferStatus::Incomplete_Multisample;
+        samples = count;
+        return FramebufferStatus::Complete;
+    };
+    for (const auto& color : state->color_attachments) {
+        const auto status = validate(color, false, false);
+        if (status != FramebufferStatus::Complete) return status;
+    }
+    auto status = validate(state->depth_attachment, true, false);
+    if (status != FramebufferStatus::Complete) return status;
+    status = validate(state->stencil_attachment, false, true);
+    if (status != FramebufferStatus::Complete) return status;
+    if (!any) return FramebufferStatus::Incomplete_Missing_Attachment;
+    for (auto buffer : state->draw_buffer_per_color_output) {
+        if (buffer == DrawBuffer::None) continue;
+        const auto index = int(buffer) - int(DrawBuffer::Color_Attachment0);
+        if (index < 0 || size_t(index) >= state->color_attachments.size() ||
+            state->color_attachments[index].type == FramebufferAttachmentObjectType::None)
+            return FramebufferStatus::Incomplete_Draw_Buffer;
+    }
+    if (state->read_buffer != ReadBuffer::None) {
+        const auto index = int(state->read_buffer) - int(ReadBuffer::Color_Attachment0);
+        if (index < 0 || size_t(index) >= state->color_attachments.size() ||
+            state->color_attachments[index].type == FramebufferAttachmentObjectType::None)
+            return FramebufferStatus::Incomplete_Read_Buffer;
+    }
+    return FramebufferStatus::Complete;
 }
 
 void OpenGL::Context::clear(const OpenGL::ClearBufferBits& in_buffers_to_clear)
@@ -1388,6 +1452,9 @@ void OpenGL::Context::delete_buffers(const GLsizei&  in_n,
     {
         if (m_gl_buffer_manager_ptr->is_alive_id(in_ids_ptr[n]) )
         {
+            // The backend needs the frontend object's creation time before
+            // delete_ids can release its final descriptor.
+            m_backend_gl_callbacks_ptr->on_objects_destroyed(OpenGL::ObjectType::Buffer, 1, in_ids_ptr + n);
             result = m_gl_buffer_manager_ptr->delete_ids(1,
                                                          in_ids_ptr + n);
         
@@ -1396,9 +1463,6 @@ void OpenGL::Context::delete_buffers(const GLsizei&  in_n,
                 vkgl_assert_fail();
             }
         
-            m_backend_gl_callbacks_ptr->on_objects_destroyed(OpenGL::ObjectType::Buffer,
-                                                             1,
-                                                             in_ids_ptr + n);
 		}
 	}
 }
@@ -1498,6 +1562,7 @@ void OpenGL::Context::delete_renderbuffers(const GLsizei& in_n,
     {
         if (m_gl_renderbuffer_manager_ptr->is_alive_id(in_renderbuffers_ptr[n]) )
         {
+            m_backend_gl_callbacks_ptr->on_objects_destroyed(OpenGL::ObjectType::Renderbuffer, 1, in_renderbuffers_ptr + n);
             result = m_gl_renderbuffer_manager_ptr->delete_ids(1,
                                                                in_renderbuffers_ptr + n);
         
@@ -1506,9 +1571,6 @@ void OpenGL::Context::delete_renderbuffers(const GLsizei& in_n,
                 vkgl_assert_fail();
             }
         
-            m_backend_gl_callbacks_ptr->on_objects_destroyed(OpenGL::ObjectType::Renderbuffer,
-                                                             1,
-                                                             in_renderbuffers_ptr + n);
 		}
 	}
 }
@@ -1554,17 +1616,15 @@ void OpenGL::Context::delete_textures(const GLsizei& in_n,
     {
         if (m_gl_texture_manager_ptr->is_alive_id(in_ids_ptr[n]) )
         {
+            m_backend_gl_callbacks_ptr->on_objects_destroyed(OpenGL::ObjectType::Texture, 1, in_ids_ptr + n);
             result = m_gl_texture_manager_ptr->delete_ids(1,
-                                                         in_ids_ptr);
+                                                         in_ids_ptr + n);
         
             if (!result)
             {
                 vkgl_assert_fail();
             }
         
-            m_backend_gl_callbacks_ptr->on_objects_destroyed(OpenGL::ObjectType::Texture,
-                                                             1,
-                                                             in_ids_ptr);
 		}
 	}
 }
@@ -2575,11 +2635,11 @@ void OpenGL::Context::get_parameter(const OpenGL::ContextProperty&    in_pname,
 #endif
     if (OpenGL::Utils::is_texture_binding_pname(in_pname) ) // todo
     {
-        vkgl_not_implemented();
+        m_gl_state_manager_ptr->get_parameter(in_pname, in_arg_type, out_arg_value_ptr);
     }
     else
     {
-        vkgl_assert_fail();
+        m_gl_state_manager_ptr->get_parameter(in_pname, in_arg_type, out_arg_value_ptr);
     }
 }
 
@@ -2973,17 +3033,14 @@ void OpenGL::Context::get_uniform_indices(const GLuint&        in_program,
 GLint OpenGL::Context::get_uniform_location(const GLuint& in_program,
                                             const GLchar* in_name) const
 {
-    GLint result = GL_INVALID_INDEX;
+    GLint result = -1;
 
     vkgl_assert(m_gl_program_manager_ptr != nullptr);
 
-    if (!m_gl_program_manager_ptr->get_active_uniform_by_name(in_program,
+    m_gl_program_manager_ptr->get_active_uniform_by_name(in_program,
                                                               nullptr, /* in_opt_time_marker_ptr */
                                                               in_name,
-                                                             &result) )
-    {
-        vkgl_assert_fail();
-    }
+                                                             &result);
 
     return result;
 }
@@ -3721,11 +3778,13 @@ void* OpenGL::Context::map_buffer(const OpenGL::BufferTarget& in_target,
     vkgl_assert(m_gl_state_manager_ptr     != nullptr);
 
     const auto& buffer_reference_ptr = m_gl_state_manager_ptr->get_bound_buffer_object(in_target);
-    vkgl_assert(buffer_reference_ptr != nullptr);
+    if (!buffer_reference_ptr || buffer_reference_ptr->get_payload().id == 0)
+    {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Operation); return nullptr;
+    }
 
-    const auto buffer_reference_time_marker = buffer_reference_ptr->get_payload().time_marker;
     const auto buffer_size                  = m_gl_buffer_manager_ptr->get_buffer_size( buffer_reference_ptr->get_payload().id,
-                                                                                       &buffer_reference_time_marker);
+                                                                                       nullptr);
 
     return m_backend_gl_callbacks_ptr->map_buffer(buffer_reference_ptr->get_payload().id,
                                                   in_access,
@@ -3736,20 +3795,26 @@ void* OpenGL::Context::map_buffer(const OpenGL::BufferTarget& in_target,
 void* OpenGL::Context::map_buffer_range(const OpenGL::BufferTarget& in_target,
                                         const GLintptr&             in_offset,
                                         const GLsizeiptr&           in_length,
-                                        const OpenGL::BufferAccess& in_access)
+                                        GLbitfield                  in_flags)
 {
     FUN_ENTRY(DEBUG_DEPTH);
+    if (!(in_flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Operation); return nullptr;
+    }
     
     vkgl_assert(m_backend_gl_callbacks_ptr != nullptr);
     vkgl_assert(m_gl_state_manager_ptr     != nullptr);
 
-    const auto buffer_id = m_gl_state_manager_ptr->get_bound_buffer_object(in_target)->get_payload().id;
-    vkgl_assert(buffer_id != 0);
-
-    return m_backend_gl_callbacks_ptr->map_buffer(buffer_id,
-                                                  in_access,
-                                                  in_offset,
-                                                  in_length);
+    const auto* binding = m_gl_state_manager_ptr->get_bound_buffer_object(in_target);
+    if (!binding || binding->get_payload().id == 0)
+    {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Operation); return nullptr;
+    }
+    const auto access = (in_flags & GL_MAP_READ_BIT)
+        ? ((in_flags & GL_MAP_WRITE_BIT) ? BufferAccess::Read_Write : BufferAccess::Read_Only)
+        : BufferAccess::Write_Only;
+    return m_backend_gl_callbacks_ptr->map_buffer(binding->get_payload().id, access,
+                                                  in_offset, in_length, in_flags);
 }
 
 void OpenGL::Context::multi_draw_arrays(const OpenGL::DrawCallMode& in_mode,
@@ -4091,10 +4156,14 @@ void OpenGL::Context::set_matrix_uniform(const GLint&    in_location,
     
     auto program_id = m_gl_state_manager_ptr->get_state()->program_proxy_reference_ptr->get_payload().id;
     
+    std::vector<GLfloat> column_major;
+    if (in_transpose && in_location != -1 && in_n_array_items > 0) {
+        column_major = OpenGL::UniformData::transpose(in_value_ptr, in_n_array_items, in_n_columns, in_n_rows);
+    }
     m_backend_gl_callbacks_ptr->update_uniform_data(program_id,
-    													in_location,
-    													in_n_array_items,
-    													in_value_ptr);
+                                                  in_location,
+                                                  in_n_array_items,
+                                                  in_transpose && !column_major.empty() ? column_major.data() : in_value_ptr);
 }
 
 void OpenGL::Context::set_pixel_store_property(const OpenGL::PixelStoreProperty& in_property,

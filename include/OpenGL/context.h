@@ -407,7 +407,7 @@ namespace OpenGL
         void* map_buffer_range         (const OpenGL::BufferTarget& in_target,
                                         const GLintptr&             in_offset,
                                         const GLsizeiptr&           in_length,
-                                        const OpenGL::BufferAccess& in_access);
+                                        GLbitfield                  in_flags);
         bool  unmap_buffer             (const OpenGL::BufferTarget& in_target);
 
 

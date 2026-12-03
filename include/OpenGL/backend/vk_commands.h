@@ -8,6 +8,7 @@
 #include "Common/macros.h"
 #include "OpenGL/types.h"
 #include "OpenGL/frontend/gl_reference.h"
+#include <vector>
 
 namespace OpenGL
 {
@@ -49,6 +50,7 @@ namespace OpenGL
         TEX_SUB_IMAGE_1D,
         TEX_SUB_IMAGE_2D,
         TEX_SUB_IMAGE_3D,
+        UPLOAD_TEXTURE_2D,
         GENERATE_MIPMAP,
         UNMAP_BUFFER,
         VALIDATE_PROGRAM,
@@ -83,6 +85,18 @@ namespace OpenGL
     } CommandBase;
 
     typedef std::unique_ptr<CommandBase, std::function<void(CommandBase*) > > CommandBaseUniquePtr;
+
+    struct UploadTexture2DCommand : public CommandBase {
+        GLTextureReferenceUniquePtr texture;
+        uint32_t level, width, height;
+        int32_t x, y;
+        std::vector<uint8_t> bytes;
+
+        UploadTexture2DCommand(GLTextureReferenceUniquePtr reference, uint32_t mip, int32_t offset_x,
+                               int32_t offset_y, uint32_t w, uint32_t h, std::vector<uint8_t> data)
+            :CommandBase(CommandType::UPLOAD_TEXTURE_2D), texture(std::move(reference)),
+             level(mip), width(w), height(h), x(offset_x), y(offset_y), bytes(std::move(data)) {}
+    };
 
     struct AcquireSwapchainImageCommand : public CommandBase
     {

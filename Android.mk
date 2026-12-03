@@ -1,112 +1,32 @@
 LOCAL_PATH := $(call my-dir)
+VKGL_ROOT := $(LOCAL_PATH)
 
-###########################
-#
-# GL shared library
-#
-###########################
+# Collect sources with make, independently of the host shell.
+vkgl_sources = $(foreach dir,$(1),$(wildcard $(dir)/*.cpp) $(call vkgl_sources,$(wildcard $(dir)/*/)))
 
 include $(CLEAR_VARS)
-
 LOCAL_MODULE := VKGL32
-
-LOCAL_C_INCLUDES := $(LOCAL_PATH)/include
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/deps
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/deps/Anvil/include
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/deps/Anvil/deps/glslang
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/deps/Anvil/deps/glslang/include
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/include/Khronos
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/include/Khronos/GL
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/include/Khronos/KHR
-
-LOCAL_EXPORT_C_INCLUDES := $(LOCAL_C_INCLUDES)
-
-MY_FILES_PATH := \
-	$(LOCAL_PATH)/src/OpenGL \
-	$(LOCAL_PATH)/src/Common \
-
-MY_FILES_SUFFIX := %.cpp
-
-My_All_Files := $(foreach src_path,$(MY_FILES_PATH), $(shell find "$(src_path)" -type f) ) 
-My_All_Files := $(My_All_Files:$(MY_CPP_PATH)/./%=$(MY_CPP_PATH)%)
-
-MY_SRC_LIST  := $(filter $(MY_FILES_SUFFIX),$(My_All_Files)) 
-MY_SRC_LIST  := $(MY_SRC_LIST:$(LOCAL_PATH)/%=%)
-
-LOCAL_SRC_FILES := $(MY_SRC_LIST)
-
-
-LOCAL_CXXFLAGS = -g -std=c++17 -Wall
-LOCAL_CXXFLAGS += -frtti -fno-exceptions
-LOCAL_CXXFLAGS += -fdeclspec
-LOCAL_CXXFLAGS += -fms-extensions
-#LOCAL_CXXFLAGS += -O3
-LOCAL_CXXFLAGS += -funwind-tables -fvisibility=hidden
-
-LOCAL_CXXFLAGS += -DVK_USE_PLATFORM_ANDROID_KHR
-
-LOCAL_LDLIBS := -ldl
-#building as a shared lib
-
-LOCAL_STATIC_LIBRARIES := Anvil
-
-LOCAL_STATIC_LIBRARIES += OSDependent
-LOCAL_STATIC_LIBRARIES += OGLCompiler
-LOCAL_STATIC_LIBRARIES += HLSL
-LOCAL_STATIC_LIBRARIES += glslang
-LOCAL_STATIC_LIBRARIES += SPIRV
-
-LOCAL_STATIC_LIBRARIES += enkiTS
-
+LOCAL_C_INCLUDES := $(VKGL_ROOT)/include $(VKGL_ROOT)/deps \
+    $(VKGL_ROOT)/deps/Anvil/include $(VKGL_ROOT)/deps/Anvil/deps/glslang \
+    $(VKGL_ROOT)/deps/Anvil/deps/glslang/include $(VKGL_ROOT)/include/Khronos
+LOCAL_SRC_FILES := $(patsubst $(VKGL_ROOT)/%,%,$(call vkgl_sources,$(VKGL_ROOT)/src/OpenGL $(VKGL_ROOT)/src/Common))
+LOCAL_CPPFLAGS := -std=c++17 -frtti -fno-exceptions -fvisibility=hidden \
+    -DVK_USE_PLATFORM_ANDROID_KHR -DGL_GLEXT_PROTOTYPES
+ifeq ($(VKGL_TRACE),1)
+LOCAL_CPPFLAGS += -DVKGL_ANDROID_TRACE
+endif
+LOCAL_LDLIBS := -ldl -landroid -llog
+LOCAL_LDFLAGS := -Wl,-Bsymbolic-functions
+LOCAL_STATIC_LIBRARIES := Anvil OSDependent OGLCompiler HLSL glslang SPIRV enkiTS
 include $(BUILD_SHARED_LIBRARY)
-
-
-###########################
-#
-# EGL shared library
-#
-###########################
 
 include $(CLEAR_VARS)
-
 LOCAL_MODULE := VKGL32_EGL
-
-LOCAL_C_INCLUDES := $(LOCAL_PATH)/include
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/deps
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/deps/Anvil/include
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/deps/Anvil/deps/glslang
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/deps/Anvil/deps/glslang/include
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/include/Khronos
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/include/Khronos/GL
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/include/Khronos/KHR
-
-LOCAL_EXPORT_C_INCLUDES := $(LOCAL_C_INCLUDES)
-
-MY_FILES_PATH := \
-	$(LOCAL_PATH)/src/EGL \
-	$(LOCAL_PATH)/src/Common \
-
-MY_FILES_SUFFIX := %.cpp
-
-My_All_Files := $(foreach src_path,$(MY_FILES_PATH), $(shell find "$(src_path)" -type f) ) 
-My_All_Files := $(My_All_Files:$(MY_CPP_PATH)/./%=$(MY_CPP_PATH)%)
-
-MY_SRC_LIST  := $(filter $(MY_FILES_SUFFIX),$(My_All_Files)) 
-MY_SRC_LIST  := $(MY_SRC_LIST:$(LOCAL_PATH)/%=%)
-
-LOCAL_SRC_FILES := $(MY_SRC_LIST)
-
-
-LOCAL_CXXFLAGS = -g -std=c++11 -Wall
-#LOCAL_CXXFLAGS += -O3
-LOCAL_CXXFLAGS += -funwind-tables -fvisibility=hidden
-
-LOCAL_CXXFLAGS += -DVK_USE_PLATFORM_ANDROID_KHR
-
-LOCAL_LDLIBS := -ldl -landroid
-#building as a shared lib
-
+LOCAL_C_INCLUDES := $(VKGL_ROOT)/include $(VKGL_ROOT)/include/Khronos
+LOCAL_SRC_FILES := $(patsubst $(VKGL_ROOT)/%,%,$(call vkgl_sources,$(VKGL_ROOT)/src/EGL))
+LOCAL_CPPFLAGS := -std=c++17 -fvisibility=hidden
+LOCAL_SHARED_LIBRARIES := VKGL32
 include $(BUILD_SHARED_LIBRARY)
 
-include $(LOCAL_PATH)/deps/Anvil/Android.mk \
-		$(LOCAL_PATH)/deps/enkiTS/Android.mk
+include $(VKGL_ROOT)/deps/Anvil/Android.mk
+include $(VKGL_ROOT)/deps/enkiTS/Android.mk

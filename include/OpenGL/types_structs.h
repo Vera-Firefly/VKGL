@@ -272,6 +272,15 @@ namespace OpenGL
 	
 	} FpeState;
 
+    // Shared until glUniform changes the bytes. Draws retain the old version
+    // until their submission completes; its Vulkan storage is created by the backend.
+    struct UniformBufferSnapshot
+    {
+        std::vector<uint8_t> bytes;
+        std::shared_ptr<Anvil::Buffer> buffer;
+        uint64_t offset = 0;
+    };
+
     typedef struct UniformResource
     {
     	struct BufferBlockInfo
@@ -285,11 +294,9 @@ namespace OpenGL
             	BufferInfo();
             };
             
-        	OpenGL::GLBufferReferenceUniquePtr gl_buffer_reference_ptr;
-        	OpenGL::VKBufferReferenceUniquePtr vk_buffer_reference_ptr;
         	bool 									is_default_uniform_buffer;
         	std::vector<BufferInfo> 				buffers;
-        	Anvil::Buffer* 							buffer_ptr;
+            std::shared_ptr<UniformBufferSnapshot> snapshot;
         	
         	BufferBlockInfo();
         	~BufferBlockInfo();
@@ -332,6 +339,7 @@ namespace OpenGL
     typedef struct BufferState
     {
         OpenGL::BufferAccess              access;
+        GLbitfield                        map_flags = 0;
         std::vector<OpenGL::BufferTarget> buffer_targets_used;
         void*                             map_pointer;
         uint64_t                          map_size;
@@ -947,6 +955,11 @@ namespace OpenGL
         //std::unordered_map<OpenGL::BufferTarget, OpenGL::GLBufferReferenceUniquePtr>                    nonindexed_buffer_binding_ptrs;
         OpenGL::GLProgramReferenceUniquePtr program_reference_ptr;
         OpenGL::GLVAOReferenceUniquePtr     vao_reference_ptr;
+        // Capture buffer storage at draw submission, independently of VAO pointer setup.
+        std::vector<OpenGL::GLBufferReferenceUniquePtr> vertex_buffer_references;
+        OpenGL::GLBufferReferenceUniquePtr index_buffer_reference;
+        std::vector<std::vector<OpenGL::GLTextureReferenceUniquePtr>> sampled_textures;
+        std::vector<std::vector<std::shared_ptr<UniformBufferSnapshot>>> uniform_snapshots;
 
         GLContextStateBindingReferences(OpenGL::GLProgramReferenceUniquePtr in_program_reference_ptr,
                                         OpenGL::GLVAOReferenceUniquePtr     	in_vao_reference_ptr)
@@ -958,6 +971,26 @@ namespace OpenGL
     } GLContextStateBindingReferences;
 
     typedef std::unique_ptr<GLContextStateBindingReferences, std::function<void(GLContextStateBindingReferences*)> > GLContextStateBindingReferencesUniquePtr;
+
+    struct PixelStoreState
+    {
+        uint32_t pack_alignment = 4;
+        uint32_t pack_image_height = 0;
+        bool     pack_lsb_first = false;
+        uint32_t pack_row_length = 0;
+        uint32_t pack_skip_images = 0;
+        uint32_t pack_skip_pixels = 0;
+        uint32_t pack_skip_rows = 0;
+        bool     pack_swap_bytes = false;
+        uint32_t unpack_alignment = 4;
+        uint32_t unpack_image_height = 0;
+        bool     unpack_lsb_first = false;
+        uint32_t unpack_row_length = 0;
+        uint32_t unpack_skip_images = 0;
+        uint32_t unpack_skip_pixels = 0;
+        uint32_t unpack_skip_rows = 0;
+        bool     unpack_swap_bytes = false;
+    };
 
     typedef struct ContextState
     {
@@ -1043,23 +1076,6 @@ namespace OpenGL
         OpenGL::GLFramebufferReferenceUniquePtr  read_framebuffer_proxy_reference_ptr;
         OpenGL::GLRenderbufferReferenceUniquePtr renderbuffer_proxy_reference_ptr;
 
-        uint32_t pack_alignment;
-        uint32_t pack_image_height;
-        bool     pack_lsb_first;
-        uint32_t pack_row_length;
-        uint32_t pack_skip_images;
-        uint32_t pack_skip_pixels;
-        uint32_t pack_skip_rows;
-        bool     pack_swap_bytes;
-        uint32_t unpack_alignment;
-        uint32_t unpack_image_height;
-        bool     unpack_lsb_first;
-        uint32_t unpack_row_length;
-        uint32_t unpack_skip_images;
-        uint32_t unpack_skip_pixels;
-        uint32_t unpack_skip_rows;
-        bool     unpack_swap_bytes;
-
         std::unordered_map<IndexedBufferTarget,  IndexedBufferBinding, IndexedBufferTargetHashFunction> indexed_buffer_proxy_binding_ptrs;
         std::unordered_map<OpenGL::BufferTarget, OpenGL::GLBufferReferenceUniquePtr>                    nonindexed_buffer_proxy_binding_ptrs;
         OpenGL::GLProgramReferenceUniquePtr                                                             program_proxy_reference_ptr;
@@ -1135,7 +1151,7 @@ namespace OpenGL
         int32_t      index;
         uint32_t     is_row_major;  /* 1 = true,                                      0 otherwise */
         int32_t      location;
-        uint32_t      binding_point;
+        int32_t       binding_point;
         int32_t      matrix_stride; /* 0 for non matrix uniforms in non-default UBs, -1 for default UB uniforms */
         std::string  name;
         int32_t      offset;
@@ -1148,7 +1164,7 @@ namespace OpenGL
            :array_stride       (-1),
             index              (GL_INVALID_INDEX),
             is_row_major       (UINT32_MAX),
-            binding_point		(0),
+            binding_point      (-1),
             location           (-1),
             matrix_stride      (-1),
             offset             (-1),
@@ -1169,7 +1185,7 @@ namespace OpenGL
                                 const int32_t&      in_matrix_stride,
                                 const bool&         in_is_row_major,
                                 const int32_t&      in_location,
-                                const uint32_t&      in_binding_point,
+                                const int32_t&       in_binding_point,
                                 const int32_t&      in_index,
                                 const bool&      in_is_default_uniform)
             :array_stride       (in_array_stride),

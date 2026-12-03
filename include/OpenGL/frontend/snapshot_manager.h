@@ -111,12 +111,12 @@ namespace OpenGL
 
             for (const auto& current_snapshot : m_snapshots)
             {
-                result += static_cast<uint32_t>(current_snapshot.second->references.size() );
+                result += current_snapshot.second->reference_count;
             }
 
             if (in_include_tot_snapshot_references)
             {
-                result += static_cast<uint32_t>(m_tot_snapshot_references.size() );
+                result += m_tot_snapshot_reference_count;
             }
 
             return result;
@@ -173,7 +173,7 @@ namespace OpenGL
             {
                 auto old_snapshot_iterator = m_snapshots.find(old_last_modified_time);
 
-                if (old_snapshot_iterator->second->references.size() == 0)
+                if (old_snapshot_iterator->second->reference_count == 0)
                 {
                     /* FAST PATH */
                     {
@@ -218,7 +218,7 @@ namespace OpenGL
                     /* Check if the previous ToT snapshot is being referenced. If not, it's safe to drop it.
                      * If there's at least 1 reference, the snapshot will be removed at some point in on_reference_destroyed()
                      */
-                    if (m_snapshots.at(old_last_modified_time)->references.size() == 0)
+                    if (m_snapshots.at(old_last_modified_time)->reference_count == 0)
                     {
                         m_snapshots.erase(old_last_modified_time);
                     }
@@ -233,7 +233,7 @@ namespace OpenGL
         {
             std::unique_ptr<void, std::function<void(void*)> > internal_data_nonproxy_ptr; /* all object references forbidden to have ALWAYS_LATEST timestamps                */
             std::unique_ptr<void, std::function<void(void*)> > internal_data_proxy_ptr;    /* any object reference embedded within is allowed to have ALWAYS_LATEST timestamp */
-            std::vector<const ObjectReferenceType*>            references;
+            uint32_t reference_count = 0;
         } StateSnapshot;
         typedef std::unique_ptr<StateSnapshot> StateSnapshotUniquePtr;
 
@@ -250,12 +250,12 @@ namespace OpenGL
                 vkgl_assert(snapshot_iterator != m_snapshots.end() )
                 if (snapshot_iterator != m_snapshots.end() )
                 {
-                    snapshot_iterator->second->references.push_back(in_reference_ptr);
+                    ++snapshot_iterator->second->reference_count;
                 }
             }
             else
             {
-                m_tot_snapshot_references.push_back(in_reference_ptr);
+                ++m_tot_snapshot_reference_count;
             }
         }
 
@@ -275,16 +275,12 @@ namespace OpenGL
                         vkgl_assert(snapshot_iterator != m_snapshots.end() );
                         if (snapshot_iterator != m_snapshots.end() )
                         {
-                            auto reference_iterator = std::find(snapshot_iterator->second->references.begin(),
-                                                                snapshot_iterator->second->references.end  (),
-                                                                in_reference_ptr);
-
-                            vkgl_assert(reference_iterator != snapshot_iterator->second->references.end() );
-                            if (reference_iterator != snapshot_iterator->second->references.end() )
+                            vkgl_assert(snapshot_iterator->second->reference_count > 0);
+                            if (snapshot_iterator->second->reference_count > 0)
                             {
-                                snapshot_iterator->second->references.erase(reference_iterator);
+                                --snapshot_iterator->second->reference_count;
 
-                                if (snapshot_iterator->second->references.size() == 0)
+                                if (snapshot_iterator->second->reference_count == 0)
                                 {
                                     /* The snapshot is no longer being referenced anywhere. If there are newer snapshots
                                      * available, it's safe to release this object.
@@ -299,15 +295,8 @@ namespace OpenGL
                     }
                     else
                     {
-                        auto reference_iterator = std::find(m_tot_snapshot_references.begin(),
-                                                            m_tot_snapshot_references.end  (),
-                                                            in_reference_ptr);
-
-                        vkgl_assert(reference_iterator != m_tot_snapshot_references.end() );
-                        if ((reference_iterator != m_tot_snapshot_references.end() ))
-                        {
-                            m_tot_snapshot_references.erase(reference_iterator);
-                        }
+                        vkgl_assert(m_tot_snapshot_reference_count > 0);
+                        if (m_tot_snapshot_reference_count > 0) --m_tot_snapshot_reference_count;
                     }
                 }
             }
@@ -325,7 +314,7 @@ namespace OpenGL
         const GLuint                                         m_object_id;
         std::unique_ptr<void, std::function<void(void*)> >   m_scratch_snapshot_ptr;
         std::map<OpenGL::TimeMarker, StateSnapshotUniquePtr> m_snapshots;
-        std::vector<const ObjectReferenceType*>              m_tot_snapshot_references;
+        uint32_t m_tot_snapshot_reference_count = 0;
 
         std::function<void()>    m_on_all_references_deleted_func;
         IStateSnapshotAccessors* m_state_snapshot_accesors_ptr;

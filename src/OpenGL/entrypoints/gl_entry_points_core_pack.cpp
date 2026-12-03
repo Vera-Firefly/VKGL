@@ -3717,13 +3717,12 @@ void *OpenGL::vkglMapBufferRange (GLenum target, GLintptr offset, GLsizeiptr len
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
 
-    const auto access_vkgl = OpenGL::Utils::get_buffer_access_for_gl_enum(   access);
     const auto target_vkgl = OpenGL::Utils::get_buffer_target_for_gl_enum(   target);
 
     return in_context_p->map_buffer_range(target_vkgl,
                                                offset,
                                                length,
-                                            access_vkgl);
+                                            access);
 
 }
 

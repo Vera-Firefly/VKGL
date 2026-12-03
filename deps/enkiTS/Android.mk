@@ -13,7 +13,7 @@ MY_FILES_PATH := \
 
 MY_FILES_SUFFIX := %.cpp
 
-My_All_Files := $(foreach src_path,$(MY_FILES_PATH), $(shell find "$(src_path)" -type f) ) 
+My_All_Files := $(wildcard $(LOCAL_PATH)/src/*.cpp)
 My_All_Files := $(My_All_Files:$(MY_CPP_PATH)/./%=$(MY_CPP_PATH)%)
 
 MY_SRC_LIST  := $(filter $(MY_FILES_SUFFIX),$(My_All_Files)) 

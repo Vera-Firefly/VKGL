@@ -7,6 +7,7 @@
 
 #include "enkiTS/src/TaskScheduler_c.h"
 #include "OpenGL/types.h"
+#include <mutex>
 
 namespace OpenGL
 {
@@ -88,6 +89,8 @@ namespace OpenGL
 
         /* Private variables */
         enkiTaskScheduler* m_task_scheduler_ptr;
+        std::mutex m_tasks_mutex;
+        std::vector<std::unique_ptr<Task>> m_tasks;
     };
 }
 #endif /* VKGL_VK_THREAD_POOL_H */

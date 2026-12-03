@@ -44,7 +44,7 @@
  *  instance to re-use parent's DS layouts. Non-orphaned DescriptorSetGroup instances will throw an assertion failure if any
  *  call that would have modified the layout is issued.
  *
- *  Each DescriptorSetGroup instance uses its own VkDescriptorPool instance.
+ *  DescriptorSetGroup instances can share a pool whose lifetime covers all allocated sets.
  *
  *  DescriptorSetGroup instances are reference-counted.
  **/
@@ -119,7 +119,10 @@ namespace Anvil
          *
          *  @param in_parent_dsg_ptr Pointer to a DSG without a parent. Must not be nullptr.
          **/
-        static DescriptorSetGroupUniquePtr create(const DescriptorSetGroup* in_parent_dsg_ptr);
+        static DescriptorSetGroupUniquePtr create(const DescriptorSetGroup* in_parent_dsg_ptr,
+                                                  std::shared_ptr<Anvil::DescriptorPool> in_pool = nullptr);
+
+        std::shared_ptr<Anvil::DescriptorPool> create_pool(uint32_t in_n_groups) const;
 
         /** Retrieves a Vulkan instance of the descriptor set, as configured for the DSG instance's set
          *  at index @param in_n_set.
@@ -339,6 +342,7 @@ namespace Anvil
 
         /* Private members */
         mutable DescriptorPoolUniquePtr                                          m_descriptor_pool_ptr;
+        std::shared_ptr<Anvil::DescriptorPool>                                    m_shared_descriptor_pool_ptr;
         mutable std::map<uint32_t, std::unique_ptr<DescriptorSetInfoContainer> > m_descriptor_sets;
         const Anvil::BaseDevice*                                                 m_device_ptr;
         std::vector<const Anvil::DescriptorSetCreateInfo*>                       m_ds_create_info_ptrs;

@@ -41,6 +41,7 @@ namespace OpenGL
          *       window is resized.
          */
         void recreate_swapchain(const bool& in_defer_till_acquisition);
+        void release_surface();
 
         uint32_t get_n_swapchain_images() const
         {
@@ -118,7 +119,7 @@ namespace OpenGL
             void*    window_handle;
 
             SwapchainPropsSnapshot()
-                :swap_interval(0),
+                :swap_interval(1),
                  window_handle(nullptr)
             {
                 /* Stub */
@@ -172,7 +173,7 @@ namespace OpenGL
         std::map<OpenGL::TimeMarker, InternalSwapchainDataUniquePtr>                                                       m_time_marker_to_internal_swapchain_data_map;
 
         mutable std::mutex                  m_mutex;
-        const uint32_t                      m_n_swapchain_images;
+        mutable uint32_t                    m_n_swapchain_images;
         const VKGL::PixelFormatRequirements m_pixel_format_reqs;
         bool                                m_should_recreate_swapchain;
     };

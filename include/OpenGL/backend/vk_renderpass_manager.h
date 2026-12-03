@@ -34,7 +34,7 @@ namespace OpenGL
         /* Private variables */
         IBackend* const m_backend_ptr;
 
-        std::unordered_map<RenderPassHash, Anvil::RenderPass*> m_renderpass_ptr_map;
+        std::unordered_map<RenderPassHash, std::vector<Anvil::RenderPass*>> m_renderpass_ptr_map;
         std::vector<Anvil::RenderPassUniquePtr>                m_renderpass_ptrs;
         VKGL::SharedMutex                                      m_rw_mutex;
 

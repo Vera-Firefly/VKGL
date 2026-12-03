@@ -1501,6 +1501,8 @@ bool Anvil::CommandBufferBase::record_bind_pipeline(Anvil::PipelineBindPoint in_
     pipeline_vk = (in_pipeline_bind_point == Anvil::PipelineBindPoint::COMPUTE) ? m_device_ptr->get_compute_pipeline_manager ()->get_pipeline(in_pipeline_id)
                                                                                 : m_device_ptr->get_graphics_pipeline_manager()->get_pipeline(in_pipeline_id);
 
+    if (pipeline_vk == VK_NULL_HANDLE) return false;
+
     #ifdef STORE_COMMAND_BUFFER_COMMANDS
     {
         if (!m_command_stashing_disabled)

@@ -240,7 +240,7 @@ void OpenGL::GLTextureManager::get_texture_level_parameter(const GLuint&        
     
         switch (in_pname)
         {
-            case OpenGL::TextureLevelProperty::Texture_Internal_Format:		result_gl = OpenGL::Utils::get_gl_enum_for_internal_format(texture_mip_state_ptr->internal_format);	break;
+            case OpenGL::TextureLevelProperty::Texture_Internal_Format:		result_gl = (texture_mip_state_ptr->width && texture_mip_state_ptr->height && texture_mip_state_ptr->internal_format != InternalFormat::Unknown) ? OpenGL::Utils::get_gl_enum_for_internal_format(texture_mip_state_ptr->internal_format) : 0;	break;
             case OpenGL::TextureLevelProperty::Texture_Width:				result_gl = texture_mip_state_ptr->width;																break;
             case OpenGL::TextureLevelProperty::Texture_Height:				result_gl = texture_mip_state_ptr->height;																break;
             case OpenGL::TextureLevelProperty::Texture_Depth:				result_gl = texture_mip_state_ptr->depth;																break;
@@ -326,12 +326,12 @@ end:
 }
 
 bool OpenGL::GLTextureManager::get_texture_target(const GLuint&                     in_id,
-													OpenGL::TextureTarget*		out_target_ptr) const
+													OpenGL::TextureTarget*		out_target_ptr,
+                                                    const OpenGL::TimeMarker* in_time_marker_ptr) const
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-	auto texture_ptr = get_texture_ptr(in_id,
-                                     nullptr /* in_opt_time_marker_ptr */);
+    auto texture_ptr = get_texture_ptr(in_id, in_time_marker_ptr);
     bool result     = false;
 
     vkgl_assert(texture_ptr != nullptr);

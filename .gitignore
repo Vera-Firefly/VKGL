@@ -1,0 +1,5 @@
+/obj/
+/libs/
+/build/
+/build-logs/
+__pycache__/

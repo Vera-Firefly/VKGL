@@ -5,6 +5,7 @@
 #include "Common/macros.h"
 #include "OpenGL/backend/vk_image_manager.h"
 #include "OpenGL/backend/vk_format_manager.h"
+#include "OpenGL/backend/vk_frame_graph.h"
 #include "OpenGL/backend/vk_reference.h"
 #include "OpenGL/backend/vk_utils.h"
 #include "OpenGL/frontend/gl_texture_manager.h"
@@ -55,6 +56,7 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
     vkgl_assert(image_props_iterator != m_images.end() );
     vkgl_assert(in_frontend_time_marker != OpenGL::LATEST_SNAPSHOT_AVAILABLE); /* This special value is only allowed for frontend managers ! */
 
+    if (image_props_iterator == m_images.end()) return new_reference_ptr;
     image_data_ptr = image_props_iterator->second.get();
 
     {
@@ -106,20 +108,15 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                         
                         vkgl_assert(texture_mip_state_ptr != nullptr);
                         vkgl_assert(texture_state_ptr 		!= nullptr);
+                        if (!texture_mip_state_ptr || !texture_mip_state_ptr->width || !texture_mip_state_ptr->height) {
+                            fprintf(stderr, "VKGL texture has no storage id=%u\n", in_id);
+                            return new_reference_ptr;
+                        }
                         
                         {
-                            if (texture_mip_states_ptr->size() > 1)
-                            {
-                                const auto max_dimension = std::max(std::max(texture_mip_state_ptr->depth,
-                                                                             texture_mip_state_ptr->height),
-                                                                    texture_mip_state_ptr->width);
-                        
-                                n_mipmaps = static_cast<uint32_t>(1 + log2(max_dimension) );
-                            }
-                            else
-                            {
-                                n_mipmaps = texture_mip_states_ptr->size();
-                            }
+                            const auto max_dimension = std::max(texture_mip_state_ptr->width, texture_mip_state_ptr->height);
+                            n_mipmaps = 1;
+                            for (auto size = max_dimension; size > 1; size >>= 1) ++n_mipmaps;
                         }
                         
                         vkgl_assert(n_mipmaps 			!= 0);
@@ -134,45 +131,32 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                         }
                     }
                     
-                    Anvil::ImageUniquePtr 		new_image_ptr;
+                    std::shared_ptr<Anvil::Image> new_image_ptr;
                     Anvil::ImageViewUniquePtr new_image_view_ptr;
-                    Anvil::SamplerUniquePtr 	new_sampler_ptr;
-                    
-                    new_image_ptr 		= create_vk_image(in_id,
-                    											in_frontend_time_marker,
-                    											true);		/* in_is_texture */
-                    
-                    if (tot_texture_mip_state_ptr == nullptr 					||
-                    	//*tot_texture_mip_state_ptr != *texture_mip_state_ptr) ||
-                    	memcmp(tot_texture_mip_state_ptr,
-                    			texture_mip_state_ptr,
-                    			sizeof(OpenGL::TextureMipState) ) != 0 		||
-                    	tot_n_layers != n_layers								||
-                    	tot_n_mipmaps != n_mipmaps							)
+                    Anvil::SamplerUniquePtr new_sampler_ptr;
+
+                    // Sampler/state snapshots share the image itself, including its memory owner.
+                    // Rebinding a borrowed MemoryBlock to a fresh image loses ownership and contents.
+                    const bool same_storage = tot_texture_mip_state_ptr != nullptr &&
+                        tot_texture_mip_state_ptr->width == texture_mip_state_ptr->width &&
+                        tot_texture_mip_state_ptr->height == texture_mip_state_ptr->height &&
+                        tot_texture_mip_state_ptr->depth == texture_mip_state_ptr->depth &&
+                        tot_texture_mip_state_ptr->internal_format == texture_mip_state_ptr->internal_format &&
+                        tot_texture_mip_state_ptr->samples == texture_mip_state_ptr->samples &&
+                        tot_n_layers == n_layers && tot_n_mipmaps == n_mipmaps;
+                    if (same_storage)
+                        new_image_ptr = tot_image_iterator->second->image_ptr;
+                    else
                     {
-                        auto memory_feature_flags = (new_image_ptr->get_create_info_ptr()->get_tiling() == Anvil::ImageTiling::OPTIMAL) ? Anvil::MemoryFeatureFlagBits::DEVICE_LOCAL_BIT
-                    																													: Anvil::MemoryFeatureFlagBits::HOST_COHERENT_BIT | Anvil::MemoryFeatureFlagBits::MAPPABLE_BIT;
-                    	
-                    	m_backend_ptr->get_memory_allocator_ptr()->add_image_whole(new_image_ptr.get(),
-    																					memory_feature_flags);
-                		auto shared_memory_block_ptr = new_image_ptr->get_memory_block();
-                		vkgl_assert(shared_memory_block_ptr != nullptr);
-                	}
-                	else
-                	{
-                		auto tot_image_ptr				= tot_image_iterator->second->image_ptr.get();
-                		auto shared_memory_block_ptr = tot_image_ptr->get_memory_block();
-                		vkgl_assert(shared_memory_block_ptr != nullptr);
-                		
-                		new_image_ptr->set_memory(shared_memory_block_ptr);
-                		
-                		{
-                			const_cast<Anvil::ImageCreateInfo*>(new_image_ptr->get_create_info_ptr() )->set_mipmaps_to_upload(const_cast<Anvil::ImageCreateInfo*>(tot_image_ptr->get_create_info_ptr() )->get_mipmaps_to_upload() );
-                		}
-                	}
-                	
-                	new_image_view_ptr = create_vk_image_view(in_id,
-                													new_image_ptr.get() );
+                        new_image_ptr = create_vk_image(in_id, in_frontend_time_marker, true);
+                        if (!new_image_ptr ||
+                            !m_backend_ptr->get_memory_allocator_ptr()->add_image_whole(new_image_ptr.get(), Anvil::MemoryFeatureFlagBits::DEVICE_LOCAL_BIT) ||
+                            !new_image_ptr->get_memory_block())
+                            return new_reference_ptr;
+                        m_backend_ptr->get_frame_graph_ptr()->register_image(new_image_ptr);
+                    }
+
+                    new_image_view_ptr = create_vk_image_view(in_id, new_image_ptr.get(), texture_state_ptr);
                 	
                 	if (tot_texture_state_ptr == nullptr 				||
                 		//*tot_texture_state_ptr != *texture_state_ptr) ||
@@ -193,6 +177,7 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                     vkgl_assert(new_image_view_ptr != nullptr);
                     vkgl_assert(new_sampler_ptr 	!= nullptr);
                     
+                    if (!new_image_view_ptr || !new_image_ptr || !new_sampler_ptr) return new_reference_ptr;
                     ref_image_ptr 		= new_image_ptr.get();
                     ref_image_view_ptr = new_image_view_ptr.get();
                     ref_sampler_ptr 	= new_sampler_ptr.get();
@@ -241,46 +226,31 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                         vkgl_assert(renderbuffer_state_ptr != nullptr);
                     }
                     
-                    Anvil::ImageUniquePtr 		new_image_ptr;
+                    std::shared_ptr<Anvil::Image> new_image_ptr;
                     Anvil::ImageViewUniquePtr new_image_view_ptr;
-                    
-                    new_image_ptr 		= create_vk_image(in_id,
-                    											in_frontend_time_marker,
-                    											false);		/* in_is_texture */
-                    
-                    if (tot_renderbuffer_state_ptr == nullptr 						||
-                    	//*tot_renderbuffer_state_ptr != *renderbuffer_state_ptr) ||
-                    	memcmp(tot_renderbuffer_state_ptr,
-                    			renderbuffer_state_ptr,
-                    			sizeof(OpenGL::RenderbufferState) ) != 0		)
+                    if (tot_renderbuffer_state_ptr &&
+                        tot_renderbuffer_state_ptr->width == renderbuffer_state_ptr->width &&
+                        tot_renderbuffer_state_ptr->height == renderbuffer_state_ptr->height &&
+                        tot_renderbuffer_state_ptr->samples == renderbuffer_state_ptr->samples &&
+                        tot_renderbuffer_state_ptr->internal_format == renderbuffer_state_ptr->internal_format)
+                        new_image_ptr = tot_image_iterator->second->image_ptr;
+                    else
                     {
-                    	auto memory_feature_flags = (new_image_ptr->get_create_info_ptr()->get_tiling() == Anvil::ImageTiling::OPTIMAL) ? Anvil::MemoryFeatureFlagBits::DEVICE_LOCAL_BIT
-                    																													: Anvil::MemoryFeatureFlagBits::HOST_COHERENT_BIT | Anvil::MemoryFeatureFlagBits::MAPPABLE_BIT;
-                    	
-                    	m_backend_ptr->get_memory_allocator_ptr()->add_image_whole(new_image_ptr.get(),
-    																					memory_feature_flags);
-                		auto shared_memory_block_ptr = new_image_ptr->get_memory_block();
-                		vkgl_assert(shared_memory_block_ptr != nullptr);
-                	}
-                	else
-                	{
-                	    auto tot_image_ptr				= tot_image_iterator->second->image_ptr.get();
-                		auto shared_memory_block_ptr = tot_image_ptr->get_memory_block();
-                		vkgl_assert(shared_memory_block_ptr != nullptr);
-                		
-                		new_image_ptr->set_memory(shared_memory_block_ptr);
-                		
-                		{
-                			const_cast<Anvil::ImageCreateInfo*>(new_image_ptr->get_create_info_ptr() )->set_mipmaps_to_upload(const_cast<Anvil::ImageCreateInfo*>(tot_image_ptr->get_create_info_ptr() )->get_mipmaps_to_upload() );
-                		}
-                	}
-                	
+                        new_image_ptr = create_vk_image(in_id, in_frontend_time_marker, false);
+                        if (!new_image_ptr ||
+                            !m_backend_ptr->get_memory_allocator_ptr()->add_image_whole(new_image_ptr.get(), Anvil::MemoryFeatureFlagBits::DEVICE_LOCAL_BIT) ||
+                            !new_image_ptr->get_memory_block())
+                            return new_reference_ptr;
+                        m_backend_ptr->get_frame_graph_ptr()->register_image(new_image_ptr);
+                    }
+
                 	new_image_view_ptr = create_vk_image_view(in_id,
                 													new_image_ptr.get() );
                 	
                     vkgl_assert(new_image_ptr 		!= nullptr);
                     vkgl_assert(new_image_view_ptr != nullptr);
                     
+                    if (!new_image_view_ptr || !new_image_ptr) return new_reference_ptr;
                     ref_image_ptr 		= new_image_ptr.get();
                     ref_image_view_ptr = new_image_view_ptr.get();
         
@@ -445,8 +415,7 @@ Anvil::ImageUniquePtr OpenGL::VKImageManager::create_vk_image(const GLuint&     
             const std::vector<TextureMipStateUniquePtr>* texture_mip_states_ptr				= nullptr;
             const OpenGL::TextureState* 					texture_state_ptr					= nullptr;
             {
-                frontend_texture_ptr->get_texture_target(in_id,
-            											&texture_target);
+                frontend_texture_ptr->get_texture_target(in_id, &texture_target, &in_frontend_time_marker);
                 frontend_texture_ptr->get_texture_mip_state_ptr(in_id,
                 												&in_frontend_time_marker,
                 												&layers,
@@ -465,7 +434,7 @@ Anvil::ImageUniquePtr OpenGL::VKImageManager::create_vk_image(const GLuint&     
             height 				= texture_mip_states_ptr->at(0)->height;
             depth 				= texture_mip_states_ptr->at(0)->depth;
             n_layers 			= layers;
-            n_mipmaps 				= texture_mip_states_ptr->size();
+            n_mipmaps = (width > 1 || height > 1) ? 2 : 1;
             n_samples 			= texture_mip_states_ptr->at(0)->samples;
             usage_flags			= OpenGL::VKUtils::get_image_usage_flags_for_gl_internal_format(gl_internal_format);
         
@@ -513,13 +482,14 @@ Anvil::ImageUniquePtr OpenGL::VKImageManager::create_vk_image(const GLuint&     
     		//vk_format_feature_flags |= Anvil::FormatFeatureFlagBits::STORAGE_IMAGE_BIT;
         }
         
-        sample_count = static_cast<Anvil::SampleCountFlagBits>(static_cast<int32_t>(sample_count) + std::floor(std::log2(n_samples) ) );
+        sample_count = static_cast<Anvil::SampleCountFlagBits>(std::max(1u, n_samples));
         vk_format = m_backend_ptr->get_format_manager_ptr()->get_best_fit_anvil_format(gl_internal_format,
         																					vk_format_feature_flags);
-    	tiliing_flag = (Anvil::Formats::has_depth_aspect(vk_format) || Anvil::Formats::has_stencil_aspect(vk_format) ) ? Anvil::ImageTiling::OPTIMAL
-    																													: Anvil::ImageTiling::LINEAR;
+        tiliing_flag = Anvil::ImageTiling::OPTIMAL;
     }
     
+    if (!width || !height || !depth || !n_layers || vk_format == Anvil::Format::UNKNOWN) return result_ptr;
+
     create_info_ptr = Anvil::ImageCreateInfo::create_no_alloc(device_ptr, 					/* in_device_ptr */
                                                             vk_image_type,/*OpenGL::VKUtils::get_image_type_for_gl_texture_target(&texture_target),*/								/* in_type */
                                                             vk_format,								/* in_format */
@@ -545,7 +515,7 @@ Anvil::ImageUniquePtr OpenGL::VKImageManager::create_vk_image(const GLuint&     
 
     #if defined(_DEBUG)
     {
-        result_ptr->set_name_formatted("GL texture %d",
+        if (result_ptr) result_ptr->set_name_formatted("GL texture %d",
                                        in_id);
     }
     #endif
@@ -553,8 +523,28 @@ Anvil::ImageUniquePtr OpenGL::VKImageManager::create_vk_image(const GLuint&     
     return result_ptr;
 }
 
+Anvil::ImageView* OpenGL::VKImageManager::get_attachment_view(const OpenGL::VKImageReference* in_reference_ptr,
+                                                           uint32_t in_mip, uint32_t in_layer)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto& payload = in_reference_ptr->get_payload();
+    auto& props = m_images.at(ImageMapKey(payload.id, payload.frontend_object_creation_time_marker))->image_map.at(payload.backend_image_creation_time_marker);
+    auto& view = props->attachment_views[std::make_pair(in_mip, in_layer)];
+    if (!view)
+    {
+        auto image = props->image_ptr.get();
+        auto info = Anvil::ImageViewCreateInfo::create_2D(m_backend_ptr->get_device_ptr(), image,
+            in_layer, in_mip, 1, props->image_view_ptr->get_create_info_ptr()->get_aspect(),
+            image->get_create_info_ptr()->get_format(), Anvil::ComponentSwizzle::IDENTITY,
+            Anvil::ComponentSwizzle::IDENTITY, Anvil::ComponentSwizzle::IDENTITY, Anvil::ComponentSwizzle::IDENTITY);
+        view = Anvil::ImageView::create(std::move(info));
+    }
+    return view.get();
+}
+
 Anvil::ImageViewUniquePtr OpenGL::VKImageManager::create_vk_image_view(const GLuint&              in_id,
-																				Anvil::Image*		in_image_ptr)
+                                                                    Anvil::Image* in_image_ptr,
+                                                                    const OpenGL::TextureState* texture_state)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
@@ -572,11 +562,21 @@ Anvil::ImageViewUniquePtr OpenGL::VKImageManager::create_vk_image_view(const GLu
     	format_aspects |= current_format_aspect;
     }
     
+    uint32_t base_level = 0, level_count = in_image_ptr->get_n_mipmaps();
+    if (texture_state) {
+        if (texture_state->base_level < 0 || texture_state->max_level < texture_state->base_level ||
+            static_cast<uint32_t>(texture_state->base_level) >= level_count) return result_ptr;
+        base_level = static_cast<uint32_t>(texture_state->base_level);
+        level_count = std::min(level_count - 1, static_cast<uint32_t>(texture_state->max_level)) - base_level + 1;
+        // Non-mipmapped GL filters always sample the base level, regardless of derivatives.
+        if (texture_state->min_filter == OpenGL::TextureMinFilter::Nearest ||
+            texture_state->min_filter == OpenGL::TextureMinFilter::Linear) level_count = 1;
+    }
     create_info_ptr = Anvil::ImageViewCreateInfo::create_2D(device_ptr,
                                                              in_image_ptr,
                                                              0,                 /*in_n_base_layer*/
-                                                             0,                 /*in_n_base_mipmap_level*/
-                                                             in_image_ptr->get_n_mipmaps(),                 /*in_n_mipmaps*/
+                                                             base_level,
+                                                             level_count,
                                                              format_aspects,
                                                              format,
                                                              Anvil::ComponentSwizzle::IDENTITY,
@@ -591,7 +591,7 @@ Anvil::ImageViewUniquePtr OpenGL::VKImageManager::create_vk_image_view(const GLu
 
     #if defined(_DEBUG)
     {
-        result_ptr->set_name_formatted("GL texture %d",
+        if (result_ptr) result_ptr->set_name_formatted("GL texture %d",
                                        in_id);
     }
     #endif
@@ -610,8 +610,7 @@ Anvil::SamplerUniquePtr OpenGL::VKImageManager::create_vk_sampler(const GLuint& 
 	const std::vector<OpenGL::TextureMipStateUniquePtr>* texture_mip_states_ptr = nullptr;
     const OpenGL::TextureState* 							texture_state_ptr		= nullptr;
     {
-        frontend_texture_ptr->get_texture_target(in_id,
-    											&texture_target);
+        frontend_texture_ptr->get_texture_target(in_id, &texture_target, &in_frontend_time_marker);
         frontend_texture_ptr->get_texture_mip_state_ptr(in_id,
         												&in_frontend_time_marker,
         												nullptr, /* out_layers_ptr */
@@ -653,7 +652,7 @@ Anvil::SamplerUniquePtr OpenGL::VKImageManager::create_vk_sampler(const GLuint& 
 
     #if defined(_DEBUG)
     {
-        result_ptr->set_name_formatted("GL texture %d",
+        if (result_ptr) result_ptr->set_name_formatted("GL texture %d",
                                        in_id);
     }
     #endif
@@ -762,19 +761,14 @@ void OpenGL::VKImageManager::on_reference_destroyed(ImageData*                in
         }
     }
 
-	{
-    	auto current_image_iterator = in_image_data_ptr->image_map.begin();
-    	
-    	while (current_image_iterator->first != in_image_data_ptr->image_map.rbegin()->first)
-    	{
-    		if (current_image_iterator->second->reference_ptrs.size() == 0)
-    		{
-    			in_image_data_ptr->image_map.erase(current_image_iterator);
-    		}
-    		
-        	current_image_iterator = in_image_data_ptr->image_map.begin();
-    	}
-	}
+    // Retain snapshots still referenced by queued GPU work and always advance.
+    for (auto it = in_image_data_ptr->image_map.begin(); it != in_image_data_ptr->image_map.end();)
+    {
+        if (it->first != in_image_data_ptr->tot_image_time_marker && it->second->reference_ptrs.empty())
+            it = in_image_data_ptr->image_map.erase(it);
+        else
+            ++it;
+    }
 
     if (get_n_references(in_image_data_ptr)   == 0 &&
         in_image_data_ptr->has_been_destroyed)

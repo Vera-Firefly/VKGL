@@ -29,6 +29,8 @@ namespace OpenGL
         void on_buffer_deleted     (Anvil::Buffer* in_buffer_ptr);
         void on_image_deleted      (Anvil::Image*  in_image_ptr);
         void on_swapchain_recreated();
+        void release_swapchain_image();
+        void register_image(const std::shared_ptr<Anvil::Image>& image);
 
     private:
         /* Private type definitions */
@@ -52,6 +54,8 @@ namespace OpenGL
 
         typedef struct BufferInfo
         {
+            Anvil::AccessFlags access = Anvil::AccessFlagBits::NONE;
+            Anvil::PipelineStageFlags stages = Anvil::PipelineStageFlagBits::TOP_OF_PIPE_BIT;
             uint32_t owning_queue_family_index;
 
             BufferInfo()
@@ -63,8 +67,11 @@ namespace OpenGL
 
         typedef struct ImageInfo
         {
+            Anvil::AccessFlags access = Anvil::AccessFlagBits::NONE;
+            Anvil::PipelineStageFlags stages = Anvil::PipelineStageFlagBits::TOP_OF_PIPE_BIT;
             Anvil::ImageLayout aspect_layout;
             uint32_t           owning_queue_family_index;
+            std::weak_ptr<Anvil::Image> owner;
 
             ImageInfo()
                 :aspect_layout      (Anvil::ImageLayout::UNDEFINED),    //< default value as per spec
@@ -118,6 +125,10 @@ namespace OpenGL
              *       From frame graph's perspective, we still need to make sure we keep track of information necessary to correctly sync all
              *       aspects of the default FB's state.
              */
+            Anvil::AccessFlags color_access = Anvil::AccessFlagBits::NONE;
+            Anvil::AccessFlags ds_access = Anvil::AccessFlagBits::NONE;
+            Anvil::PipelineStageFlags color_stages = Anvil::PipelineStageFlagBits::TOP_OF_PIPE_BIT;
+            Anvil::PipelineStageFlags ds_stages = Anvil::PipelineStageFlagBits::TOP_OF_PIPE_BIT;
             Anvil::ImageLayout color_aspect_layout;
             Anvil::ImageLayout ds_aspect_layout;
             uint32_t           owning_queue_family_index;
@@ -220,10 +231,13 @@ namespace OpenGL
             uint32_t            framebuffer_size[2];  //< only valid if uses_renderpass is true.
             Anvil::RenderPass*  renderpass_ptr;       //< only valid if uses_renderpass is true.
             bool                uses_renderpass;      //< only valid for UNIVERSAL queue families.
+            bool                uses_single_subpass = false;
 
             std::vector<OpenGL::IVKFrameGraphNode*> graph_node_ptrs;
             std::vector<OpenGL::NodeIOUniquePtr>    input_ptrs;
             std::vector<OpenGL::NodeIOUniquePtr>    output_ptrs;
+            // Shared ordering for render-pass attachment IDs and framebuffer views.
+            std::vector<const OpenGL::NodeIO*> renderpass_attachments;
 
             std::vector<GroupNodeConnectionInfoUniquePtr>              incoming_group_node_connections_ptr; //< TODO: this is somewhat duplicate to *src_dst_group_node_connections* used elsewhere in this header.
                                                                                                             //<       the ways the two are used are tad different but ultimately serve similar purpose; any way we could merge them?
@@ -439,6 +453,7 @@ namespace OpenGL
                                             std::vector<GroupNodeUniquePtr>*                                                                  out_group_nodes_ptr,
                                             std::unordered_map<const GroupNode*, std::vector<GroupNodeToGroupNodeSquashedConnection> >*       out_src_dst_group_node_connections_ptr);
         bool execute_cpu_prepass           (const std::vector<VKFrameGraphNodeUniquePtr>&                                                     in_node_ptrs);
+        Anvil::DescriptorSetGroupUniquePtr allocate_descriptor_set_group(const Anvil::DescriptorSetGroup* in_template) override;
         bool inject_swapchain_acquire_nodes(std::vector<VKFrameGraphNodeUniquePtr>&                                                           inout_node_ptrs);
         bool record_command_buffers        (const std::vector<GroupNodeUniquePtr>&                                                            in_group_nodes_ptr,
                                             const std::unordered_map<const GroupNode*, std::vector<GroupNodeToGroupNodeSquashedConnection> >& in_src_dst_group_node_connections,
@@ -457,10 +472,19 @@ namespace OpenGL
         /* Private variables */
         uint32_t                               m_acquired_swapchain_image_index;
         OpenGL::VKSwapchainReference*          m_acquired_swapchain_reference_ptr;
+        // A flush can submit rendering before a later call presents the image.
+        // Keep its acquisition node (reference and semaphore) alive across executes.
+        VKFrameGraphNodeUniquePtr             m_acquired_swapchain_node_ptr;
         OpenGL::IVKFrameGraphNode*             m_active_graph_node_ptr;
         GroupNode*                             m_active_group_node_ptr;
         Anvil::SubPassID                       m_active_subpass_id;
         Anvil::Semaphore*                      m_swapchain_acquire_sem_ptr;
+        bool m_swapchain_acquire_wait_pending = false;
+        uint64_t m_profile_execution_count = 0;
+        uint32_t m_profile_submit_count = 0;
+        uint32_t m_profile_pool_count = 0;
+        Anvil::Queue* m_present_queue_ptr = nullptr;
+        void set_present_queue(Anvil::Queue* in_queue) override { m_present_queue_ptr = in_queue; }
 
         const OpenGL::IBackend*                m_backend_ptr;
         const OpenGL::IContextObjectManagers*  m_frontend_ptr;
@@ -490,6 +514,12 @@ namespace OpenGL
         //< along with all nodes that contributed to the submission. Once the fence is set, it is safe
         //< to release all objects.
         std::vector<ActiveSubmission> m_active_submissions;
+
+        struct DescriptorPoolChunk {
+            std::shared_ptr<Anvil::DescriptorPool> pool;
+            uint32_t remaining = 0;
+        };
+        std::unordered_map<const Anvil::DescriptorSetGroup*, DescriptorPoolChunk> m_descriptor_pool_chunks;
 
         std::mutex m_execute_mutex;
         std::mutex m_general_mutex;

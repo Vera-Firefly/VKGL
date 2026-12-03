@@ -1,3 +1,4 @@
+#include "Anvil/include/misc/render_pass_create_info.h"
 /* VKGL (c) 2018 Dominik Witczak
  *
  * This code is licensed under MIT license (see LICENSE.txt for details)
@@ -11,6 +12,7 @@
 #include "OpenGL/backend/vk_gfx_pipeline_manager.h"
 #include "OpenGL/backend/vk_spirv_manager.h"
 #include "OpenGL/frontend/gl_vao_manager.h"
+#include "OpenGL/perf_scope.h"
 
 
 OpenGL::VKGFXPipelineManager::GLState::GLState()
@@ -132,7 +134,11 @@ OpenGL::VKGFXPipelineManager::GLState::GLState(const OpenGL::ContextState*      
      point_sprite_coord_origin           (in_context_state_ptr->point_sprite_coord_origin),
 
      cull_face_mode                      (in_context_state_ptr->cull_face_mode),
-     front_face                          (in_context_state_ptr->front_face),
+     front_face                          (in_context_state_ptr->draw_framebuffer_proxy_reference_ptr->get_payload().id == 0
+                                            ? in_context_state_ptr->front_face
+                                            : (in_context_state_ptr->front_face == OpenGL::FrontFaceOrientation::Clockwise
+                                                ? OpenGL::FrontFaceOrientation::Counter_Clockwise
+                                                : OpenGL::FrontFaceOrientation::Clockwise)),
      polygon_offset_factor               (in_context_state_ptr->polygon_offset_factor),
      polygon_offset_units                (in_context_state_ptr->polygon_offset_units),
 
@@ -276,9 +282,10 @@ Anvil::GraphicsPipelineCreateInfoUniquePtr OpenGL::VKGFXPipelineManager::GFXPipe
                     ++n_binding)
         {
             const auto& current_binding   = vao_state_ptr->vertex_attribute_arrays.at(n_binding);
+            if (!current_binding.enabled) continue;
             const auto  current_attribute = Anvil::VertexInputAttribute              (n_binding, /* in_location */
                                                                                       get_format_for_vaa(current_binding),
-                                                                                      static_cast<uint32_t>(reinterpret_cast<uint64_t>(current_binding.pointer) ));
+                                                                                      0); // Offset is supplied by vkCmdBindVertexBuffers.
             auto        current_stride    = static_cast<uint32_t>(current_binding.stride);
 
             /* TODO: This should actually be taking program-side binding information, not VAO's! */
@@ -312,9 +319,54 @@ Anvil::GraphicsPipelineCreateInfoUniquePtr OpenGL::VKGFXPipelineManager::GFXPipe
         result_ptr->set_descriptor_set_create_info(ds_create_info_vec_ptr);
     }
 
-    /* TODO: Blending support */
-    vkgl_assert(!gl_state.is_blend_enabled);
+    {
+    auto blend_factor = [](OpenGL::BlendFunction value) {
+        switch (value) {
+            case OpenGL::BlendFunction::Constant_Alpha: return Anvil::BlendFactor::CONSTANT_ALPHA;
+            case OpenGL::BlendFunction::Constant_Color: return Anvil::BlendFactor::CONSTANT_COLOR;
+            case OpenGL::BlendFunction::Dst_Alpha: return Anvil::BlendFactor::DST_ALPHA;
+            case OpenGL::BlendFunction::Dst_Color: return Anvil::BlendFactor::DST_COLOR;
+            case OpenGL::BlendFunction::One: return Anvil::BlendFactor::ONE;
+            case OpenGL::BlendFunction::One_Minus_Constant_Alpha: return Anvil::BlendFactor::ONE_MINUS_CONSTANT_ALPHA;
+            case OpenGL::BlendFunction::One_Minus_Constant_Color: return Anvil::BlendFactor::ONE_MINUS_CONSTANT_COLOR;
+            case OpenGL::BlendFunction::One_Minus_Dst_Alpha: return Anvil::BlendFactor::ONE_MINUS_DST_ALPHA;
+            case OpenGL::BlendFunction::One_Minus_Dst_Color: return Anvil::BlendFactor::ONE_MINUS_DST_COLOR;
+            case OpenGL::BlendFunction::One_Minus_Src_Alpha: return Anvil::BlendFactor::ONE_MINUS_SRC_ALPHA;
+            case OpenGL::BlendFunction::One_Minus_Src_Color: return Anvil::BlendFactor::ONE_MINUS_SRC_COLOR;
+            case OpenGL::BlendFunction::Src_Alpha: return Anvil::BlendFactor::SRC_ALPHA;
+            case OpenGL::BlendFunction::Src_Alpha_Saturate: return Anvil::BlendFactor::SRC_ALPHA_SATURATE;
+            case OpenGL::BlendFunction::Src_Color: return Anvil::BlendFactor::SRC_COLOR;
+            case OpenGL::BlendFunction::Zero: return Anvil::BlendFactor::ZERO;
+            default: vkgl_assert_fail(); return Anvil::BlendFactor::ONE;
+        }
+    };
+    auto blend_op = [](OpenGL::BlendEquation value) {
+        switch (value) {
+            case OpenGL::BlendEquation::Function_Add: return Anvil::BlendOp::ADD;
+            case OpenGL::BlendEquation::Function_Subtract: return Anvil::BlendOp::SUBTRACT;
+            case OpenGL::BlendEquation::Function_Reverse_Subtract: return Anvil::BlendOp::REVERSE_SUBTRACT;
+            case OpenGL::BlendEquation::Min: return Anvil::BlendOp::MIN;
+            case OpenGL::BlendEquation::Max: return Anvil::BlendOp::MAX;
+            default: vkgl_assert_fail(); return Anvil::BlendOp::ADD;
+        }
+    };
+    uint32_t n_color_attachments = 0;
+    const auto rp_info = rp_ptr->get_render_pass_create_info();
+    rp_info->get_subpass_n_attachments(in_subpass_id, Anvil::AttachmentType::COLOR, &n_color_attachments);
+    for (uint32_t i = 0; i < n_color_attachments; ++i) {
+        uint32_t location = 0;
+        Anvil::RenderPassAttachmentID attachment;
+        Anvil::ImageLayout layout;
+        rp_info->get_subpass_attachment_properties(in_subpass_id, Anvil::AttachmentType::COLOR, i,
+            &attachment, &layout, nullptr, nullptr, &location);
+        const auto mask = static_cast<Anvil::ColorComponentFlagBits>((gl_state.color_writemask_for_draw_buffers >> (location * 4)) & 15);
+        result_ptr->set_color_blend_attachment_properties(location, gl_state.is_blend_enabled,
+            blend_op(gl_state.blend_equation_rgb), blend_op(gl_state.blend_equation_alpha),
+            blend_factor(gl_state.blend_func_src_rgb), blend_factor(gl_state.blend_func_dst_rgb),
+            blend_factor(gl_state.blend_func_src_alpha), blend_factor(gl_state.blend_func_dst_alpha), mask);
+    }
 
+    }
     /* Carry on with other general state */
     result_ptr->set_multisampling_properties(Anvil::SampleCountFlagBits::_1_BIT,
                                              1.0f,  /* in_min_sample_shading */
@@ -384,16 +436,13 @@ Anvil::Format OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_format_for_vaa
     
     Anvil::Format result = Anvil::Format::UNKNOWN;
 
-    /* TODO. Not a GL3.2 feature */
-    vkgl_assert(!in_vaa.integer);
-
     switch (in_vaa.type)
     {
         case OpenGL::VertexAttributeArrayType::Byte:
         {
             vkgl_assert(in_vaa.size >= 1 && in_vaa.size <= 4);
 
-            if (in_vaa.normalized)
+            if (in_vaa.normalized && !in_vaa.integer)
             {
                 result = (in_vaa.size == 1) ? Anvil::Format::R8_SNORM
                        : (in_vaa.size == 2) ? Anvil::Format::R8G8_SNORM
@@ -402,6 +451,12 @@ Anvil::Format OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_format_for_vaa
             }
             else
             {
+                if (!in_vaa.integer) {
+                    result = (in_vaa.size == 1) ? Anvil::Format::R8_SSCALED
+                           : (in_vaa.size == 2) ? Anvil::Format::R8G8_SSCALED
+                           : (in_vaa.size == 3) ? Anvil::Format::R8G8B8_SSCALED : Anvil::Format::R8G8B8A8_SSCALED;
+                    break;
+                }
                 result = (in_vaa.size == 1) ? Anvil::Format::R8_SINT
                        : (in_vaa.size == 2) ? Anvil::Format::R8G8_SINT
                        : (in_vaa.size == 3) ? Anvil::Format::R8G8B8_SINT
@@ -448,7 +503,7 @@ Anvil::Format OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_format_for_vaa
         {
             vkgl_assert(in_vaa.size >= 1 && in_vaa.size <= 4);
 
-            if (in_vaa.normalized)
+            if (in_vaa.normalized && !in_vaa.integer)
             {
                 result = (in_vaa.size == 1) ? Anvil::Format::R16_SNORM
                        : (in_vaa.size == 2) ? Anvil::Format::R16G16_SNORM
@@ -457,6 +512,12 @@ Anvil::Format OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_format_for_vaa
             }
             else
             {
+                if (!in_vaa.integer) {
+                    result = (in_vaa.size == 1) ? Anvil::Format::R16_SSCALED
+                           : (in_vaa.size == 2) ? Anvil::Format::R16G16_SSCALED
+                           : (in_vaa.size == 3) ? Anvil::Format::R16G16B16_SSCALED : Anvil::Format::R16G16B16A16_SSCALED;
+                    break;
+                }
                 result = (in_vaa.size == 1) ? Anvil::Format::R16_SINT
                        : (in_vaa.size == 2) ? Anvil::Format::R16G16_SINT
                        : (in_vaa.size == 3) ? Anvil::Format::R16G16B16_SINT
@@ -470,7 +531,7 @@ Anvil::Format OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_format_for_vaa
         {
             vkgl_assert(in_vaa.size >= 1 && in_vaa.size <= 4);
 
-            if (in_vaa.normalized)
+            if (in_vaa.normalized && !in_vaa.integer)
             {
                 result = (in_vaa.size == 1) ? Anvil::Format::R8_UNORM
                        : (in_vaa.size == 2) ? Anvil::Format::R8G8_UNORM
@@ -479,6 +540,12 @@ Anvil::Format OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_format_for_vaa
             }
             else
             {
+                if (!in_vaa.integer) {
+                    result = (in_vaa.size == 1) ? Anvil::Format::R8_USCALED
+                           : (in_vaa.size == 2) ? Anvil::Format::R8G8_USCALED
+                           : (in_vaa.size == 3) ? Anvil::Format::R8G8B8_USCALED : Anvil::Format::R8G8B8A8_USCALED;
+                    break;
+                }
                 result = (in_vaa.size == 1) ? Anvil::Format::R8_UINT
                        : (in_vaa.size == 2) ? Anvil::Format::R8G8_UINT
                        : (in_vaa.size == 3) ? Anvil::Format::R8G8B8_UINT
@@ -505,7 +572,7 @@ Anvil::Format OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_format_for_vaa
         {
             vkgl_assert(in_vaa.size >= 1 && in_vaa.size <= 4);
 
-            if (in_vaa.normalized)
+            if (in_vaa.normalized && !in_vaa.integer)
             {
                 result = (in_vaa.size == 1) ? Anvil::Format::R16_UNORM
                        : (in_vaa.size == 2) ? Anvil::Format::R16G16_UNORM
@@ -514,6 +581,12 @@ Anvil::Format OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_format_for_vaa
             }
             else
             {
+                if (!in_vaa.integer) {
+                    result = (in_vaa.size == 1) ? Anvil::Format::R16_USCALED
+                           : (in_vaa.size == 2) ? Anvil::Format::R16G16_USCALED
+                           : (in_vaa.size == 3) ? Anvil::Format::R16G16B16_USCALED : Anvil::Format::R16G16B16A16_USCALED;
+                    break;
+                }
                 result = (in_vaa.size == 1) ? Anvil::Format::R16_UINT
                        : (in_vaa.size == 2) ? Anvil::Format::R16G16_UINT
                        : (in_vaa.size == 3) ? Anvil::Format::R16G16B16_UINT
@@ -538,9 +611,6 @@ uint32_t OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_tightly_packed_stri
     
     uint32_t result = 0;
 
-    /* TODO. Not a GL3.2 feature */
-    vkgl_assert(!in_vaa.integer);
-
     switch (in_vaa.type)
     {
         case OpenGL::VertexAttributeArrayType::Byte:           result = static_cast<uint32_t>(in_vaa.size);                   break;
@@ -561,90 +631,78 @@ uint32_t OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_tightly_packed_stri
     return result;
 }
 
-OpenGL::VKGFXPipelineManager::GLStateHash OpenGL::VKGFXPipelineManager::GLState::get_hash() const
+std::string OpenGL::VKGFXPipelineManager::GLState::get_key(const OpenGL::GLVAOManager* vao_manager) const
 {
-    FUN_ENTRY(DEBUG_DEPTH);
-    
-    uint64_t hash_contributions[6] = {0, 0, 0, 0, 0, 0};
-
-    hash_contributions[0] = ((is_blend_enabled)                     ? (1 << 0)  : 0)        |
-                            ((is_color_logic_op_enabled)            ? (1 << 1)  : 0)        |
-                            ((is_cull_face_enabled)                 ? (1 << 2)  : 0)        |
-                            ((is_depth_clamp_enabled)               ? (1 << 3)  : 0)        |
-                            ((is_depth_test_enabled)                ? (1 << 4)  : 0)        |
-                            ((is_framebuffer_srgb_enabled)          ? (1 << 5)  : 0)        |
-                            ((is_line_smooth_enabled)               ? (1 << 6)  : 0)        |
-                            ((is_multisample_enabled)               ? (1 << 7)  : 0)        |
-                            ((is_polygon_offset_fill_enabled)       ? (1 << 8)  : 0)        |
-                            ((is_polygon_offset_line_enabled)       ? (1 << 9)  : 0)        |
-                            ((is_polygon_offset_point_enabled)      ? (1 << 10) : 0)        |
-                            ((is_polygon_smooth_enabled)            ? (1 << 11) : 0)        |
-                            ((is_primitive_restart_enabled)         ? (1 << 12) : 0)        |
-                            ((is_program_point_size_enabled)        ? (1 << 13) : 0)        |
-                            ((is_sample_alpha_to_coverage_enabled)  ? (1 << 14) : 0)        |
-                            ((is_sample_alpha_to_one_enabled)       ? (1 << 15) : 0)        |
-                            ((is_sample_coverage_enabled)           ? (1 << 16) : 0)        |
-                            ((is_sample_coverage_invert_enabled)    ? (1 << 17) : 0)        |
-                            ((is_sample_mask_enabled)               ? (1 << 18) : 0)        |
-                            ((is_scissor_test_enabled)              ? (1 << 19) : 0)        |
-                            ((is_stencil_test_enabled)              ? (1 << 20) : 0)        |
-                            ((is_texture_cube_map_seamless_enabled) ? (1 << 21) : 0)        |
-                            (static_cast<uint64_t>(color_writemask_for_draw_buffers) << 22);
-
-
-    hash_contributions[1] = primitive_restart_index                                        ^
-                            *reinterpret_cast<const uint64_t*>(&depth_range[0])            ^
-                            *reinterpret_cast<const uint64_t*>(&depth_range[1])            ^
-                            *reinterpret_cast<const uint32_t*>(&point_fade_threshold_size) ^
-                            *reinterpret_cast<const uint32_t*>(&point_size)                ^
-                            *reinterpret_cast<const uint32_t*>(&polygon_offset_factor)     ^
-                            *reinterpret_cast<const uint32_t*>(&polygon_offset_units)      ^
-                            *reinterpret_cast<const uint32_t*>(&sample_coverage_value)     ^
-                            sample_mask;
-
-    for (uint32_t n_user_clip_plane = 0;
-                  n_user_clip_plane < static_cast<uint32_t>(user_clip_planes_enabled.size() );
-                ++n_user_clip_plane)
-    {
-        hash_contributions[2] |= (user_clip_planes_enabled.at(n_user_clip_plane) ? (1 << (n_user_clip_plane) ) : 0);
+    std::string key;
+    auto append = [&key](const auto& value) { key.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
+    append(is_blend_enabled);
+    append(is_color_logic_op_enabled);
+    append(is_cull_face_enabled);
+    append(is_depth_clamp_enabled);
+    append(is_depth_test_enabled);
+    append(is_framebuffer_srgb_enabled);
+    append(is_line_smooth_enabled);
+    append(is_multisample_enabled);
+    append(is_polygon_offset_fill_enabled);
+    append(is_polygon_offset_line_enabled);
+    append(is_polygon_offset_point_enabled);
+    append(is_polygon_smooth_enabled);
+    append(is_primitive_restart_enabled);
+    append(is_program_point_size_enabled);
+    append(is_sample_alpha_to_coverage_enabled);
+    append(is_sample_alpha_to_one_enabled);
+    append(is_sample_coverage_enabled);
+    append(is_sample_coverage_invert_enabled);
+    append(is_sample_mask_enabled);
+    append(is_scissor_test_enabled);
+    append(is_stencil_test_enabled);
+    append(is_texture_cube_map_seamless_enabled);
+    append(primitive_restart_index);
+    append(clamp_read_color);
+    append(provoking_vertex);
+    append(point_fade_threshold_size);
+    append(point_size);
+    append(point_sprite_coord_origin);
+    append(cull_face_mode);
+    append(front_face);
+    append(polygon_offset_factor);
+    append(polygon_offset_units);
+    append(sample_coverage_value);
+    append(sample_mask);
+    append(stencil_function_back);
+    append(stencil_function_front);
+    append(stencil_op_fail_back);
+    append(stencil_op_fail_front);
+    append(stencil_op_pass_depth_fail_back);
+    append(stencil_op_pass_depth_fail_front);
+    append(stencil_op_pass_depth_pass_back);
+    append(stencil_op_pass_depth_pass_front);
+    append(blend_equation_alpha);
+    append(blend_equation_rgb);
+    append(blend_func_dst_alpha);
+    append(blend_func_dst_rgb);
+    append(blend_func_src_alpha);
+    append(blend_func_src_rgb);
+    append(depth_function);
+    append(logic_op_mode);
+    append(color_writemask_for_draw_buffers);
+    append(depth_writemask);
+    append(polygon_mode);
+    append(depth_range[0]); append(depth_range[1]);
+    append(user_clip_planes_enabled.size());
+    for (bool enabled : user_clip_planes_enabled) append(enabled);
+    append(program_reference_payload.id);
+    append(program_reference_payload.object_creation_time.time_since_epoch().count());
+    append(program_reference_payload.time_marker.time_since_epoch().count());
+    const OpenGL::VertexArrayObjectState* vao = nullptr;
+    vao_manager->get_vao_state_ptr(vao_reference_payload.id, &vao_reference_payload.time_marker, &vao);
+    for (const auto& attribute : vao->vertex_attribute_arrays) {
+        append(attribute.enabled);
+        if (!attribute.enabled) continue;
+        append(attribute.type); append(attribute.size); append(attribute.normalized);
+        append(attribute.integer); append(attribute.stride);
     }
-
-    hash_contributions[3] = (static_cast<uint64_t>(clamp_read_color))                       |
-                            (static_cast<uint64_t>(provoking_vertex)                 << 1)  |
-                            (static_cast<uint64_t>(point_sprite_coord_origin)        << 2)  |
-                            (static_cast<uint64_t>(cull_face_mode)                   << 3)  |
-                            (static_cast<uint64_t>(front_face)                       << 5)  |
-                            (static_cast<uint64_t>(sample_mask)                      << 7)  |
-                            (static_cast<uint64_t>(stencil_function_back)            << 39) |
-                            (static_cast<uint64_t>(stencil_function_front)           << 42) |
-                            (static_cast<uint64_t>(stencil_op_fail_back)             << 45) |
-                            (static_cast<uint64_t>(stencil_op_fail_front)            << 48) |
-                            (static_cast<uint64_t>(stencil_op_pass_depth_fail_back)  << 51) |
-                            (static_cast<uint64_t>(stencil_op_pass_depth_fail_front) << 54) |
-                            (static_cast<uint64_t>(stencil_op_pass_depth_pass_back)  << 57) |
-                            (static_cast<uint64_t>(stencil_op_pass_depth_pass_front) << 60);
-
-    hash_contributions[4] = (static_cast<uint64_t>(blend_equation_alpha))                   |
-                            (static_cast<uint64_t>(blend_equation_rgb)               << 3)  |
-                            (static_cast<uint64_t>(blend_func_dst_alpha)             << 7)  |
-                            (static_cast<uint64_t>(blend_func_dst_rgb)               << 11) |
-                            (static_cast<uint64_t>(blend_func_src_alpha)             << 15) |
-                            (static_cast<uint64_t>(blend_func_src_rgb)               << 19) |
-                            (static_cast<uint64_t>(depth_function)                   << 23) |
-                            (static_cast<uint64_t>(logic_op_mode)                    << 27) |
-                            ((depth_writemask) ? (1 << 31) : 0)                             |
-                            (static_cast<uint64_t>(polygon_mode)                     << 32);
-
-    hash_contributions[5] = static_cast<uint64_t>(program_reference_payload.id)                                               ^
-                            static_cast<uint64_t>(program_reference_payload.object_creation_time.time_since_epoch().count() ) ^
-                            static_cast<uint64_t>(program_reference_payload.time_marker.time_since_epoch         ().count() );
-
-    return hash_contributions[0] ^
-           hash_contributions[1] ^
-           hash_contributions[2] ^
-           hash_contributions[3] ^
-           hash_contributions[4] ^
-           hash_contributions[5];
+    return key;
 }
 
 OpenGL::VKGFXPipelineManager::GFXPipelineProps::GFXPipelineProps(IBackend*                                      in_backend_ptr,
@@ -727,14 +785,15 @@ OpenGL::GFXPipelineID OpenGL::VKGFXPipelineManager::get_pipeline_id(const OpenGL
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
+    OpenGL::PerfScope profile("pipeline_lookup");
     const auto            gl_state      = GLState          (in_context_state_ptr,
                                                             in_context_state_binding_refs_ptr);
-    const auto            gl_state_hash = gl_state.get_hash();
+    const auto            gl_state_hash = gl_state.get_key(m_frontend_ptr->get_vao_manager_ptr());
     OpenGL::GFXPipelineID result        = UINT32_MAX;
-    const auto            rp_hash       = OpenGL::VKRenderpassManager::get_rp_hash(in_rp_ptr->get_render_pass_create_info() );
+    const auto            rp_hash       = reinterpret_cast<uintptr_t>(in_rp_ptr);
 
     for (uint32_t n_iteration = 0;
-                  n_iteration < 2; /* ro access, rw access */
+                  n_iteration < 2 && result == UINT32_MAX; /* ro access, rw access */
                 ++n_iteration)
     {
         if (n_iteration == 0)
@@ -767,7 +826,6 @@ OpenGL::GFXPipelineID OpenGL::VKGFXPipelineManager::get_pipeline_id(const OpenGL
                         result = subpass_iterator->second.at(static_cast<uint32_t>(in_primitive_topology) )->get_pipeline_id();
                         vkgl_assert(result != UINT32_MAX);
 
-                        break;
                     }
                 }
             }

@@ -10,6 +10,9 @@
 #include <mutex>
 #include <sstream>
 #include <stdio.h>
+#if defined(__ANDROID__) && defined(VKGL_ANDROID_TRACE)
+#include <android/log.h>
+#endif
 
 
 #ifdef DEBUG_DEPTH
@@ -41,6 +44,13 @@
 	#define vkgl_printf(massage, ...)
 #endif
 
+
+#if defined(__ANDROID__) && defined(VKGL_ANDROID_TRACE)
+#undef FUN_ENTRY
+#undef FUN_ENTRY_GLAPI_CALL
+#define FUN_ENTRY(level) __android_log_print(ANDROID_LOG_DEBUG, "VKGLTrace", "%s", __func__)
+#define FUN_ENTRY_GLAPI_CALL(level) FUN_ENTRY(level)
+#endif
 
 namespace VKGL
 {

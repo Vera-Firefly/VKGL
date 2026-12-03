@@ -7,6 +7,7 @@
 #include "Common/macros.h"
 #include "OpenGL/backend/vk_utils.h"
 #include "OpenGL/backend/nodes/vk_acquire_swapchain_image_node.h"
+#include "OpenGL/perf_scope.h"
 
 
 OpenGL::VKNodes::AcquireSwapchainImage::AcquireSwapchainImage(const IContextObjectManagers* in_frontend_ptr,
@@ -32,6 +33,7 @@ OpenGL::VKNodes::AcquireSwapchainImage::~AcquireSwapchainImage()
     FUN_ENTRY(DEBUG_DEPTH);
     
     m_info_ptr.reset                ();
+    m_frame_acquire_sem_ptr.reset   ();
     m_swapchain_reference_ptr.reset();
 }
 
@@ -55,6 +57,7 @@ OpenGL::VKFrameGraphNodeUniquePtr OpenGL::VKNodes::AcquireSwapchainImage::create
 void OpenGL::VKNodes::AcquireSwapchainImage::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callback_ptr)
 {
     FUN_ENTRY(DEBUG_DEPTH);
+    PerfScope profile("acquire_swapchain");
     
     Anvil::SwapchainOperationErrorCode frame_acquire_result;
     auto                               frame_acquire_sem_ptr    = Anvil::SemaphoreUniquePtr(nullptr,
