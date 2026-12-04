@@ -150,8 +150,6 @@ track these changes. Use the NDK's `llvm-readelf -d` and
 `libc++_shared.so` dependency and expose no C++ runtime symbols such as `__ndk1`.
 Package both libraries from `libs/isolated/arm64-v8a` together.
 
-## 着色器缓存
+## Shader cache
 
-`VKGL_SHADER_CACHE_DIR` 指定着色器缓存的绝对目录。未设置、为空、使用相对路径、路径无效或不可写时，回退到 `$TMPDIR/vkgl-shaders`；该目录不可用时依次尝试 `$XDG_CACHE_HOME/vkgl-shaders` 和系统临时目录下的 `vkgl-shaders`。环境变量须在创建渲染上下文前设置，日志中的 `[VKGL cache] directory=` 输出实际路径。
-
-缓存保存编译后的 SPIR-V 和程序反射信息。源码、阶段、链接绑定、设备编译限制或编译器构建变化后重新编译；损坏或截断的缓存自动忽略。缓存最多保留 256 MiB、1024 项，按最近使用时间清理。
+`VKGL_SHADER_CACHE_DIR` specifies the absolute path to the shader cache directory. If it is unset, empty, relative, invalid, or not writable, the cache falls back to `$TMPDIR/vkgl-shaders`. If that directory is unavailable, it tries `$XDG_CACHE_HOME/vkgl-shaders`, followed by `vkgl-shaders` in the system temporary directory.

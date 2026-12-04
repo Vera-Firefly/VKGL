@@ -1,9 +1,5 @@
 # Android ARM64 runtime
 
-VKGL translates desktop OpenGL commands to Vulkan on Android. Rendering artifacts
-and low frame rates remain. Exported entry points and reported GL versions do not
-establish complete feature support.
-
 ## Requirements
 
 - ARM64 Android 7.0 / API 24 or newer with Vulkan and `VK_KHR_maintenance1`.
@@ -64,9 +60,6 @@ draw batching, and pixel upload conversion.
 - Basic 2D/rectangle uploads support unsigned-byte R/RG/RGB/RGBA and BGR/BGRA,
   plus packed unsigned 8:8:8:8 RGBA/BGRA. Client data is copied before returning
   and queued in draw order. PBO reads synchronize with pending backend work.
-- Texture readback, mipmap generation, compatibility rendering and many inherited
-  GL entry points remain incomplete. Complex shaders, resize/orientation changes
-  and device loss require further validation.
 - Low-frequency stderr records use `[VKGL perf]`, `[VKGL frames]`, `[VKGL slow]`
   and `[VKGL wait]`. CPU timings and frontend swap counts are not GPU timings.
 - `VKGL_TRACE=1` in the NDK build enables per-call `VKGLTrace` logging and adds
