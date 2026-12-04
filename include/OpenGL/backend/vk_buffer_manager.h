@@ -39,7 +39,7 @@ namespace OpenGL
         typedef struct BufferProps
         {
             std::shared_ptr<Anvil::Buffer>          buffer_ptr;
-            std::vector<OpenGL::VKBufferReference*> reference_ptrs;
+            uint32_t reference_count = 0;
 
             BufferProps(std::shared_ptr<Anvil::Buffer> in_buffer_ptr)
                 :buffer_ptr(std::move(in_buffer_ptr) )
@@ -59,6 +59,7 @@ namespace OpenGL
             std::map<OpenGL::TimeMarker, BufferPropsUniquePtr> buffer_map;
 
             OpenGL::TimeMarker tot_buffer_time_marker;
+            uint32_t reference_count = 0;
             bool               has_been_destroyed;
 
             BufferData()

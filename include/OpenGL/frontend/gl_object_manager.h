@@ -39,6 +39,17 @@ namespace OpenGL
 
         /* Public functions */
 
+        bool has_object(const GLuint& in_id) const
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return is_id_valid(in_id);
+        }
+
+        void set_deletion_callback(std::function<void(GLuint, TimeMarker)> callback)
+        {
+            m_deletion_callback = std::move(callback);
+        }
+
         bool delete_ids(const uint32_t& in_n_ids,
                         const GLuint*   in_ids_ptr)
         {
@@ -95,6 +106,7 @@ namespace OpenGL
         bool generate_ids(const uint32_t& in_n_ids,
                           GLuint*         out_ids_ptr)
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             bool result = false;
 
             m_id_manager_ptr->allocate(in_n_ids,
@@ -166,6 +178,7 @@ namespace OpenGL
 
         OpenGL::TimeMarker get_object_creation_time(const GLuint& in_id) const
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             const auto         props_ptr = get_general_object_props_ptr(in_id);
             OpenGL::TimeMarker result;
 
@@ -294,8 +307,9 @@ namespace OpenGL
                     {
                         const auto& object_status = object_ptr->status;
     
-                        vkgl_assert(object_status != Status::Deleted_References_Pending &&
-                                    object_status != Status::Unknown);
+                        vkgl_assert(object_status != Status::Unknown);
+                        vkgl_assert(object_status != Status::Deleted_References_Pending ||
+                                    object_ptr->snapshot_manager_ptr->get_n_references(true) > 0);
                     }
                     #endif
 
@@ -320,6 +334,7 @@ namespace OpenGL
 
         const GeneralObjectProps* get_general_object_props_ptr (const GLuint& in_id) const
         {
+            std::lock_guard<std::mutex> registry_lock(m_registry_mutex);
             GeneralObjectProps* result_ptr     = nullptr;
             const auto          object_iterator = m_object_ptrs.find(in_id);
 vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
@@ -426,6 +441,9 @@ vkgl_printf("this = %p", this);
             return result;
         }
 
+        virtual void on_object_deleted(const GLuint&) {}
+        std::function<void(GLuint, TimeMarker)> m_deletion_callback;
+
         bool update_last_modified_time(const GLuint& in_id)
         {
             bool result     = false;
@@ -468,7 +486,15 @@ vkgl_printf("this = %p", this);
                 vkgl_assert((n_snapshots == 0)                             ||
                             (n_snapshots == 1 && n_nontot_references == 0) );
 
-                m_object_ptrs.erase(object_iterator);
+                on_object_deleted(in_id);
+                if (m_deletion_callback && in_id != 0)
+                    m_deletion_callback(in_id, object_iterator->second->creation_time);
+                std::unique_ptr<GeneralObjectProps> retired;
+                {
+                    std::lock_guard<std::mutex> registry_lock(m_registry_mutex);
+                    retired = std::move(object_iterator->second);
+                    m_object_ptrs.erase(object_iterator);
+                }
                 // Keep the name reserved while queued commands/snapshots still
                 // reference the deleted object. Otherwise insert_object collides
                 // with its pending descriptor on the next glGen* call.
@@ -521,7 +547,10 @@ vkgl_printf("this = %p", this);
 
                 vkgl_assert(new_object_ptr != nullptr);
 
-                m_object_ptrs[in_id] = std::move(new_object_ptr);
+                {
+                    std::lock_guard<std::mutex> registry_lock(m_registry_mutex);
+                    m_object_ptrs[in_id] = std::move(new_object_ptr);
+                }
                 result               = true;
             }
 
@@ -537,12 +566,14 @@ vkgl_printf("this = %p", this);
 
         void on_all_snapshot_references_deleted(GLuint in_id)
         {
+            std::lock_guard<std::mutex> lock(m_mutex);
             /* If the object has been destroyed AND there are no more dangling refernces, destroy
              * the container. Otherwise, retain it.
              */
             const auto status = get_object_status(in_id);
 
-            if (status == Status::Deleted_References_Pending)
+            if (status == Status::Deleted_References_Pending &&
+                get_general_object_props_ptr(in_id)->snapshot_manager_ptr->get_n_references(true) == 0)
             {
                 delete_object(in_id);
             }
@@ -566,6 +597,7 @@ vkgl_printf("this = %p", this);
 
         GeneralObjectProps* get_general_object_props_ptr(const GLuint& in_id)
         {
+            std::lock_guard<std::mutex> registry_lock(m_registry_mutex);
             GeneralObjectProps* result_ptr     = nullptr;
             const auto          object_iterator = m_object_ptrs.find(in_id);
 vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
@@ -590,6 +622,7 @@ vkgl_printf("this = %p", this);
 
         /* Private variables */
         std::unordered_map<GLuint, std::unique_ptr<GeneralObjectProps> > m_object_ptrs;
+        mutable std::mutex m_registry_mutex;
 
         friend ObjectReferenceType;
     };

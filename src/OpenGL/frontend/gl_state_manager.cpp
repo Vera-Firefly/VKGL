@@ -6,6 +6,7 @@
 #include "OpenGL/converters.h"
 #include "OpenGL/frontend/gl_state_manager.h"
 #include "OpenGL/frontend/gl_vao_manager.h"
+#include "OpenGL/frontend/gl_buffer_manager.h"
 #include "OpenGL/utils_enum.h"
 #include <cmath>
 
@@ -24,7 +25,7 @@ OpenGL::GLStateManager::GLStateManager(const IGLLimits*         in_limits_ptr,
         new OpenGL::SnapshotManager<GLContextStateReference, GLContextStateReferenceUniquePtr, GLContextStatePayload>(0, /* in_object_id - don't care */
                                                                                                                       dynamic_cast<OpenGL::IStateSnapshotAccessors*>(this),
                                                                                                                       std::chrono::high_resolution_clock::now(),
-                                                                                                                      nullptr)
+                                                                                                                      nullptr, true)
     );
 
     /* Set up texture unit bindings */
@@ -49,9 +50,8 @@ OpenGL::GLContextStateReferenceUniquePtr OpenGL::GLStateManager::acquire_current
     /* NOTE: Must only be called from rendering context's thread */
     vkgl_assert(m_snapshot_manager_ptr != nullptr);
 
-    auto payload = GLContextStatePayload(m_snapshot_manager_ptr->get_last_modified_time() );
-    
-    return m_snapshot_manager_ptr->acquire_reference(payload);
+    // Bound objects can change without a context state setter, so resolve them for every submission.
+    return m_snapshot_manager_ptr->capture_resolved_reference();
 }
 
 std::unique_ptr<void, std::function<void(void*)> > OpenGL::GLStateManager::clone_internal_data_object(const void* in_ptr,
@@ -105,17 +105,16 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    bool modified  = false;
     auto state_ptr = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
 
     switch (in_capability)
     {
         case OpenGL::Capability::Blend:
         {
+            for (auto& blend : state_ptr->draw_buffer_blend) blend.enabled = false;
             if (state_ptr->is_blend_enabled)
             {
                 state_ptr->is_blend_enabled = false;
-                modified                    = true;
             }
 
             break;
@@ -126,7 +125,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_color_logic_op_enabled)
             {
                 state_ptr->is_color_logic_op_enabled = false;
-                modified                             = true;
             }
 
             break;
@@ -137,7 +135,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_cull_face_enabled)
             {
                 state_ptr->is_cull_face_enabled = false;
-                modified                        = true;
             }
 
             break;
@@ -148,7 +145,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_depth_clamp_enabled)
             {
                 state_ptr->is_depth_clamp_enabled = false;
-                modified                          = true;
             }
 
             break;
@@ -159,7 +155,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_depth_test_enabled)
             {
                 state_ptr->is_depth_test_enabled = false;
-                modified                         = true;
             }
 
             break;
@@ -170,7 +165,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_dither_enabled)
             {
                 state_ptr->is_dither_enabled = false;
-                modified                     = true;
             }
 
             break;
@@ -181,7 +175,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_framebuffer_srgb_enabled)
             {
                 state_ptr->is_framebuffer_srgb_enabled = false;
-                modified                               = true;
             }
 
             break;
@@ -192,7 +185,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_line_smooth_enabled)
             {
                 state_ptr->is_line_smooth_enabled = false;
-                modified                          = true;
             }
 
             break;
@@ -203,7 +195,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_multisample_enabled)
             {
                 state_ptr->is_multisample_enabled = false;
-                modified                          = true;
             }
 
             break;
@@ -214,7 +205,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_polygon_offset_fill_enabled)
             {
                 state_ptr->is_polygon_offset_fill_enabled = false;
-                modified                                  = true;
             }
 
             break;
@@ -225,7 +215,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_polygon_offset_line_enabled)
             {
                 state_ptr->is_polygon_offset_line_enabled = false;
-                modified                                  = true;
             }
 
             break;
@@ -236,7 +225,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_polygon_offset_point_enabled)
             {
                 state_ptr->is_polygon_offset_point_enabled = false;
-                modified                                   = true;
             }
 
             break;
@@ -247,7 +235,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_polygon_smooth_enabled)
             {
                 state_ptr->is_polygon_smooth_enabled = false;
-                modified                             = true;
             }
 
             break;
@@ -258,7 +245,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_primitive_restart_enabled)
             {
                 state_ptr->is_primitive_restart_enabled = false;
-                modified                                = true;
             }
 
             break;
@@ -269,7 +255,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_program_point_size_enabled)
             {
                 state_ptr->is_program_point_size_enabled = false;
-                modified                                 = true;
             }
 
             break;
@@ -280,7 +265,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_sample_alpha_to_coverage_enabled)
             {
                 state_ptr->is_sample_alpha_to_coverage_enabled = false;
-                modified                                       = true;
             }
 
             break;
@@ -291,7 +275,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_sample_alpha_to_one_enabled)
             {
                 state_ptr->is_sample_alpha_to_one_enabled = false;
-                modified                                  = true;
             }
 
             break;
@@ -302,7 +285,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_sample_coverage_enabled)
             {
                 state_ptr->is_sample_coverage_enabled = false;
-                modified                              = true;
             }
 
             break;
@@ -313,7 +295,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_scissor_test_enabled)
             {
                 state_ptr->is_scissor_test_enabled = false;
-                modified                           = true;
             }
 
             break;
@@ -324,7 +305,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_stencil_test_enabled)
             {
                 state_ptr->is_stencil_test_enabled = false;
-                modified                           = true;
             }
 
             break;
@@ -335,7 +315,6 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
             if (state_ptr->is_texture_cube_map_seamless_enabled)
             {
                 state_ptr->is_texture_cube_map_seamless_enabled = false;
-                modified                                        = true;
             }
 
             break;
@@ -347,27 +326,22 @@ void OpenGL::GLStateManager::disable(const OpenGL::Capability& in_capability)
         }
     }
 
-    if (modified)
-    {
-        m_snapshot_manager_ptr->update_last_modified_time();
-    }
 }
 
 void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    bool modified  = false;
     auto state_ptr = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
 
     switch (in_capability)
     {
         case OpenGL::Capability::Blend:
         {
+            for (auto& blend : state_ptr->draw_buffer_blend) blend.enabled = true;
             if (!state_ptr->is_blend_enabled)
             {
                 state_ptr->is_blend_enabled = true;
-                modified                    = true;
             }
 
             break;
@@ -378,7 +352,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_color_logic_op_enabled)
             {
                 state_ptr->is_color_logic_op_enabled = true;
-                modified                             = true;
             }
 
             break;
@@ -389,7 +362,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_cull_face_enabled)
             {
                 state_ptr->is_cull_face_enabled = true;
-                modified                        = true;
             }
 
             break;
@@ -400,7 +372,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_depth_clamp_enabled)
             {
                 state_ptr->is_depth_clamp_enabled = true;
-                modified                          = true;
             }
 
             break;
@@ -411,7 +382,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_depth_test_enabled)
             {
                 state_ptr->is_depth_test_enabled = true;
-                modified                         = true;
             }
 
             break;
@@ -422,7 +392,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_dither_enabled)
             {
                 state_ptr->is_dither_enabled = true;
-                modified                     = true;
             }
 
             break;
@@ -433,7 +402,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_framebuffer_srgb_enabled)
             {
                 state_ptr->is_framebuffer_srgb_enabled = true;
-                modified                               = true;
             }
 
             break;
@@ -444,7 +412,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_line_smooth_enabled)
             {
                 state_ptr->is_line_smooth_enabled = true;
-                modified                          = true;
             }
 
             break;
@@ -455,7 +422,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_multisample_enabled)
             {
                 state_ptr->is_multisample_enabled = true;
-                modified                          = true;
             }
 
             break;
@@ -466,7 +432,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_polygon_offset_fill_enabled)
             {
                 state_ptr->is_polygon_offset_fill_enabled = true;
-                modified                                  = true;
             }
 
             break;
@@ -477,7 +442,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_polygon_offset_line_enabled)
             {
                 state_ptr->is_polygon_offset_line_enabled = true;
-                modified                                  = true;
             }
 
             break;
@@ -488,7 +452,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_polygon_offset_point_enabled)
             {
                 state_ptr->is_polygon_offset_point_enabled = true;
-                modified                                   = true;
             }
 
             break;
@@ -499,7 +462,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_polygon_smooth_enabled)
             {
                 state_ptr->is_polygon_smooth_enabled = true;
-                modified                             = true;
             }
 
             break;
@@ -510,7 +472,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_primitive_restart_enabled)
             {
                 state_ptr->is_primitive_restart_enabled = true;
-                modified                                = true;
             }
 
             break;
@@ -521,7 +482,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_program_point_size_enabled)
             {
                 state_ptr->is_program_point_size_enabled = true;
-                modified                                 = true;
             }
 
             break;
@@ -532,7 +492,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_sample_alpha_to_coverage_enabled)
             {
                 state_ptr->is_sample_alpha_to_coverage_enabled = true;
-                modified                                       = true;
             }
 
             break;
@@ -543,7 +502,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_sample_alpha_to_one_enabled)
             {
                 state_ptr->is_sample_alpha_to_one_enabled = true;
-                modified                                  = true;
             }
 
             break;
@@ -554,7 +512,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_sample_coverage_enabled)
             {
                 state_ptr->is_sample_coverage_enabled = true;
-                modified                              = true;
             }
 
             break;
@@ -565,7 +522,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_scissor_test_enabled)
             {
                 state_ptr->is_scissor_test_enabled = true;
-                modified                           = true;
             }
 
             break;
@@ -576,7 +532,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_stencil_test_enabled)
             {
                 state_ptr->is_stencil_test_enabled = true;
-                modified                           = true;
             }
 
             break;
@@ -587,7 +542,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
             if (!state_ptr->is_texture_cube_map_seamless_enabled)
             {
                 state_ptr->is_texture_cube_map_seamless_enabled = true;
-                modified                                        = true;
             }
 
             break;
@@ -599,10 +553,6 @@ void OpenGL::GLStateManager::enable(const OpenGL::Capability& in_capability)
         }
     }
 
-    if (modified)
-    {
-        m_snapshot_manager_ptr->update_last_modified_time();
-    }
 }
 
 const OpenGL::GLBufferReference* OpenGL::GLStateManager::get_bound_buffer_object(const OpenGL::BufferTarget& in_target) const
@@ -635,9 +585,9 @@ const OpenGL::GLBufferReference* OpenGL::GLStateManager::get_bound_buffer_object
                                                                                                                  false /* in_proxy_references_permitted */) );
 
     vkgl_assert(in_target                                                                                    != OpenGL::BufferTarget::Element_Array_Buffer);
-    vkgl_assert(state_ptr->indexed_buffer_proxy_binding_ptrs.find(IndexedBufferTarget(in_target, in_index) ) != state_ptr->indexed_buffer_proxy_binding_ptrs.end() );
-
-    return state_ptr->indexed_buffer_proxy_binding_ptrs.at(IndexedBufferTarget(in_target, in_index) ).reference_ptr.get();
+    const auto binding = state_ptr->indexed_buffer_proxy_binding_ptrs.find(IndexedBufferTarget(in_target, in_index));
+    return binding != state_ptr->indexed_buffer_proxy_binding_ptrs.end() ? binding->second.reference_ptr.get() :
+        m_object_managers_ptr->get_buffer_manager_ptr()->get_default_object_reference().get();
 }
 
 const OpenGL::GLFramebufferReference* OpenGL::GLStateManager::get_bound_framebuffer_object(const OpenGL::FramebufferTarget& in_target) const
@@ -776,6 +726,8 @@ void OpenGL::GLStateManager::get_pixel_store_parameter(const OpenGL::PixelStoreP
 const OpenGL::ContextState* OpenGL::GLStateManager::get_state(const OpenGL::TimeMarker& in_time_marker) const
 {
     FUN_ENTRY(DEBUG_DEPTH);
+    if (in_time_marker == OpenGL::LATEST_SNAPSHOT_AVAILABLE)
+        return reinterpret_cast<const OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot());
     
     /* NOTE: If in_time_marker is OpenGL::LATEST_SNAPSHOT_AVAILABLE, the function should only be called from rendering context's thread!
      *       Otherwise, the returned pointer may go out of scope at any time.
@@ -987,7 +939,6 @@ void OpenGL::GLStateManager::init_texture_units()
         }
     }
 
-    m_snapshot_manager_ptr->update_last_modified_time();
 }
 
 void OpenGL::GLStateManager::set_active_texture(const uint32_t& in_n_texture_unit)
@@ -999,8 +950,6 @@ void OpenGL::GLStateManager::set_active_texture(const uint32_t& in_n_texture_uni
     if (state_ptr->active_texture_unit != in_n_texture_unit)
     {
         state_ptr->active_texture_unit = in_n_texture_unit;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 
 }
@@ -1010,6 +959,19 @@ void OpenGL::GLStateManager::set_error(const OpenGL::ErrorCode& in_error_code)
     FUN_ENTRY(DEBUG_DEPTH);
     
 	m_current_error_code = in_error_code;
+}
+
+void OpenGL::GLStateManager::set_vertex_constant(uint32_t index, GetSetArgumentType type, const void* value)
+{
+    auto state = reinterpret_cast<ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot());
+    if (index >= state->vertex_constant_types.size()) { set_error(ErrorCode::Invalid_Value); return; }
+    if (state->vertex_constant_types[index] == type &&
+        memcmp(state->vertex_constants->bytes.data() + index * 16, value, 16) == 0) return;
+    auto snapshot = std::make_shared<UniformBufferSnapshot>();
+    snapshot->bytes = state->vertex_constants->bytes;
+    memcpy(snapshot->bytes.data() + index * 16, value, 16);
+    state->vertex_constants = std::move(snapshot);
+    state->vertex_constant_types[index] = type;
 }
 
 void OpenGL::GLStateManager::set_blend_color(const float& in_red,
@@ -1030,8 +992,6 @@ void OpenGL::GLStateManager::set_blend_color(const float& in_red,
         state_ptr->blend_color[1] = in_green;
         state_ptr->blend_color[2] = in_blue;
         state_ptr->blend_color[3] = in_alpha;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1040,14 +1000,13 @@ void OpenGL::GLStateManager::set_blend_equation(const OpenGL::BlendEquation& in_
     FUN_ENTRY(DEBUG_DEPTH);
     
     auto state_ptr = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
+    for (auto& blend : state_ptr->draw_buffer_blend) blend.rgb = blend.alpha = in_blend_equation;
 
     if (state_ptr->blend_equation_alpha != in_blend_equation ||
         state_ptr->blend_equation_rgb   != in_blend_equation)
     {
         state_ptr->blend_equation_alpha = in_blend_equation;
         state_ptr->blend_equation_rgb   = in_blend_equation;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1057,6 +1016,10 @@ void OpenGL::GLStateManager::set_blend_functions(const OpenGL::BlendFunction& in
     FUN_ENTRY(DEBUG_DEPTH);
     
     auto state_ptr = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
+    for (auto& blend : state_ptr->draw_buffer_blend) {
+        blend.src_rgb = blend.src_alpha = in_src_rgba_function;
+        blend.dst_rgb = blend.dst_alpha = in_dst_rgba_function;
+    }
 
     if (state_ptr->blend_func_src_alpha != in_src_rgba_function ||
         state_ptr->blend_func_src_rgb   != in_src_rgba_function ||
@@ -1067,8 +1030,6 @@ void OpenGL::GLStateManager::set_blend_functions(const OpenGL::BlendFunction& in
         state_ptr->blend_func_src_rgb   = in_src_rgba_function;
         state_ptr->blend_func_dst_alpha = in_dst_rgba_function;
         state_ptr->blend_func_dst_rgb   = in_dst_rgba_function;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1080,6 +1041,10 @@ void OpenGL::GLStateManager::set_blend_functions_separate(const OpenGL::BlendFun
     FUN_ENTRY(DEBUG_DEPTH);
     
     auto state_ptr = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
+    for (auto& blend : state_ptr->draw_buffer_blend) {
+        blend.src_rgb = in_src_rgb_function; blend.dst_rgb = in_dst_rgb_function;
+        blend.src_alpha = in_src_alpha_function; blend.dst_alpha = in_dst_alpha_function;
+    }
 
     if (state_ptr->blend_func_src_alpha != in_src_alpha_function ||
         state_ptr->blend_func_src_rgb   != in_src_rgb_function   ||
@@ -1090,9 +1055,45 @@ void OpenGL::GLStateManager::set_blend_functions_separate(const OpenGL::BlendFun
         state_ptr->blend_func_src_rgb   = in_src_rgb_function;
         state_ptr->blend_func_dst_alpha = in_dst_alpha_function;
         state_ptr->blend_func_dst_rgb   = in_dst_rgb_function;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
+}
+
+void OpenGL::GLStateManager::set_blend_enabled(uint32_t index, bool enabled)
+{
+    auto state = static_cast<ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot());
+    if (index >= state->draw_buffer_blend.size()) { set_error(ErrorCode::Invalid_Value); return; }
+    state->draw_buffer_blend[index].enabled = enabled;
+    state->is_blend_enabled = state->draw_buffer_blend[0].enabled;
+}
+
+void OpenGL::GLStateManager::set_blend_equations(BlendEquation rgb, BlendEquation alpha, uint32_t index)
+{
+    auto state = static_cast<ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot());
+    if (rgb == BlendEquation::Unknown || alpha == BlendEquation::Unknown) { set_error(ErrorCode::Invalid_Enum); return; }
+    if (index != UINT32_MAX && index >= state->draw_buffer_blend.size()) { set_error(ErrorCode::Invalid_Value); return; }
+    for (uint32_t i = 0; i < state->draw_buffer_blend.size(); ++i) {
+        if (index != UINT32_MAX && index != i) continue;
+        state->draw_buffer_blend[i].rgb = rgb; state->draw_buffer_blend[i].alpha = alpha;
+    }
+    state->blend_equation_rgb = state->draw_buffer_blend[0].rgb;
+    state->blend_equation_alpha = state->draw_buffer_blend[0].alpha;
+}
+
+void OpenGL::GLStateManager::set_blend_factors(BlendFunction src_rgb, BlendFunction dst_rgb,
+    BlendFunction src_alpha, BlendFunction dst_alpha, uint32_t index)
+{
+    auto state = static_cast<ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot());
+    if (src_rgb == BlendFunction::Unknown || dst_rgb == BlendFunction::Unknown ||
+        src_alpha == BlendFunction::Unknown || dst_alpha == BlendFunction::Unknown) { set_error(ErrorCode::Invalid_Enum); return; }
+    if (index != UINT32_MAX && index >= state->draw_buffer_blend.size()) { set_error(ErrorCode::Invalid_Value); return; }
+    for (uint32_t i = 0; i < state->draw_buffer_blend.size(); ++i) {
+        if (index != UINT32_MAX && index != i) continue;
+        auto& blend = state->draw_buffer_blend[i];
+        blend.src_rgb = src_rgb; blend.dst_rgb = dst_rgb; blend.src_alpha = src_alpha; blend.dst_alpha = dst_alpha;
+    }
+    const auto& first = state->draw_buffer_blend[0];
+    state->blend_func_src_rgb = first.src_rgb; state->blend_func_dst_rgb = first.dst_rgb;
+    state->blend_func_src_alpha = first.src_alpha; state->blend_func_dst_alpha = first.dst_alpha;
 }
 
 void OpenGL::GLStateManager::set_bound_buffer_object(const OpenGL::BufferTarget&        in_target,
@@ -1110,8 +1111,6 @@ void OpenGL::GLStateManager::set_bound_buffer_object(const OpenGL::BufferTarget&
         (in_buffer_reference_ptr != nullptr && map_iterator->second != nullptr && *in_buffer_reference_ptr != *map_iterator->second) )
     {
         state_ptr->nonindexed_buffer_proxy_binding_ptrs[in_target] = std::move(in_buffer_reference_ptr);
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1126,9 +1125,16 @@ void OpenGL::GLStateManager::set_bound_buffer_object(const OpenGL::BufferTarget&
     auto state_ptr    = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
     auto map_iterator = state_ptr->indexed_buffer_proxy_binding_ptrs.find(IndexedBufferTarget(in_target, in_index) );
 
-    vkgl_assert(map_iterator != state_ptr->indexed_buffer_proxy_binding_ptrs.end() );
+    // Unbound indices have the default zero binding and need no snapshot entry.
+    if (!in_buffer_reference_ptr || in_buffer_reference_ptr->get_payload().id == 0) {
+        if (map_iterator != state_ptr->indexed_buffer_proxy_binding_ptrs.end())
+            state_ptr->indexed_buffer_proxy_binding_ptrs.erase(map_iterator);
+        return;
+    }
 
-    if ((in_buffer_reference_ptr == nullptr && map_iterator->second.reference_ptr != nullptr)                                                                    ||
+    if (map_iterator == state_ptr->indexed_buffer_proxy_binding_ptrs.end() ||
+        map_iterator->second.start_offset != in_start_offset || map_iterator->second.size != in_size ||
+        (in_buffer_reference_ptr == nullptr && map_iterator->second.reference_ptr != nullptr)                                                                    ||
         (in_buffer_reference_ptr != nullptr && map_iterator->second.reference_ptr == nullptr)                                                                    ||
         (in_buffer_reference_ptr != nullptr && map_iterator->second.reference_ptr != nullptr && *in_buffer_reference_ptr != *map_iterator->second.reference_ptr) )
     {
@@ -1136,7 +1142,6 @@ void OpenGL::GLStateManager::set_bound_buffer_object(const OpenGL::BufferTarget&
                                                                                                                       in_start_offset,
                                                                                                                       in_size);
 
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1151,8 +1156,6 @@ void OpenGL::GLStateManager::set_bound_program_object(OpenGL::GLProgramReference
         (in_program_binding_ptr != nullptr && state_ptr->program_proxy_reference_ptr != nullptr && *in_program_binding_ptr != *state_ptr->program_proxy_reference_ptr) )
     {
         state_ptr->program_proxy_reference_ptr = std::move(in_program_binding_ptr);
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1163,18 +1166,17 @@ void OpenGL::GLStateManager::set_bound_framebuffer_object(const OpenGL::Framebuf
     
     auto state_ptr = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
 
-    vkgl_assert(in_target == OpenGL::FramebufferTarget::Draw_Framebuffer || //< todo
-    			in_target == OpenGL::FramebufferTarget::Framebuffer 	|| //< todo
-    			in_target == OpenGL::FramebufferTarget::Read_Framebuffer); //< todo
-
-    if ((in_framebuffer_reference_ptr == nullptr && state_ptr->draw_framebuffer_proxy_reference_ptr != nullptr)                                                                                      ||
-        (in_framebuffer_reference_ptr != nullptr && state_ptr->draw_framebuffer_proxy_reference_ptr == nullptr)                                                                                      ||
-        (in_framebuffer_reference_ptr != nullptr && state_ptr->draw_framebuffer_proxy_reference_ptr != nullptr && *in_framebuffer_reference_ptr != *state_ptr->draw_framebuffer_proxy_reference_ptr) )
-    {
+    if (in_target == FramebufferTarget::Framebuffer) {
+        state_ptr->read_framebuffer_proxy_reference_ptr = in_framebuffer_reference_ptr ? in_framebuffer_reference_ptr->clone() : nullptr;
         state_ptr->draw_framebuffer_proxy_reference_ptr = std::move(in_framebuffer_reference_ptr);
-
-        m_snapshot_manager_ptr->update_last_modified_time();
+    } else if (in_target == FramebufferTarget::Read_Framebuffer) {
+        state_ptr->read_framebuffer_proxy_reference_ptr = std::move(in_framebuffer_reference_ptr);
+    } else if (in_target == FramebufferTarget::Draw_Framebuffer) {
+        state_ptr->draw_framebuffer_proxy_reference_ptr = std::move(in_framebuffer_reference_ptr);
+    } else {
+        set_error(ErrorCode::Invalid_Enum);
     }
+
 }
 
 void OpenGL::GLStateManager::set_bound_renderbuffer_object(OpenGL::GLRenderbufferReferenceUniquePtr in_renderbuffer_reference_ptr)
@@ -1188,8 +1190,6 @@ void OpenGL::GLStateManager::set_bound_renderbuffer_object(OpenGL::GLRenderbuffe
         (in_renderbuffer_reference_ptr != nullptr && state_ptr->renderbuffer_proxy_reference_ptr != nullptr && *in_renderbuffer_reference_ptr != *state_ptr->renderbuffer_proxy_reference_ptr) )
     {
         state_ptr->renderbuffer_proxy_reference_ptr = std::move(in_renderbuffer_reference_ptr);
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1204,8 +1204,6 @@ void OpenGL::GLStateManager::set_bound_vertex_array_object(OpenGL::GLVAOReferenc
         (in_vao_binding_ptr != nullptr && state_ptr->vao_proxy_reference_ptr != nullptr && *in_vao_binding_ptr != *state_ptr->vao_proxy_reference_ptr) )
     {
         state_ptr->vao_proxy_reference_ptr = std::move(in_vao_binding_ptr);
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1227,8 +1225,6 @@ void OpenGL::GLStateManager::set_clear_color_value(const float& in_red,
         state_ptr->color_clear_value[1] = in_green;
         state_ptr->color_clear_value[2] = in_blue;
         state_ptr->color_clear_value[3] = in_alpha;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1241,8 +1237,6 @@ void OpenGL::GLStateManager::set_clear_depth_value(const double& in_value)
     if (fabs(state_ptr->depth_clear_value - in_value) > 1e-5f)
     {
         state_ptr->depth_clear_value = in_value;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1255,8 +1249,6 @@ void OpenGL::GLStateManager::set_clear_stencil_value(const int& in_value)
     if (state_ptr->stencil_clear_value != in_value)
     {
         state_ptr->stencil_clear_value = in_value;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1276,8 +1268,6 @@ void OpenGL::GLStateManager::set_color_mask(const bool& in_red,
     if ((red_mask | green_mask | blue_mask | alpha_mask) != state_ptr->color_writemask_for_draw_buffers)
     {
         state_ptr->color_writemask_for_draw_buffers = red_mask | green_mask | blue_mask | alpha_mask;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1290,8 +1280,6 @@ void OpenGL::GLStateManager::set_cull_mode(const OpenGL::CullMode& in_mode)
     if (state_ptr->cull_face_mode != in_mode)
     {
         state_ptr->cull_face_mode = in_mode;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1304,8 +1292,6 @@ void OpenGL::GLStateManager::set_depth_function(const OpenGL::DepthFunction& in_
     if (state_ptr->depth_function != in_function)
     {
         state_ptr->depth_function = in_function;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1318,8 +1304,6 @@ void OpenGL::GLStateManager::set_depth_mask(const bool& in_flag)
     if (state_ptr->depth_writemask != in_flag)
     {
         state_ptr->depth_writemask = in_flag;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1335,8 +1319,6 @@ void OpenGL::GLStateManager::set_depth_range(const double& in_near,
     {
         state_ptr->depth_range[0] = in_near;
         state_ptr->depth_range[1] = in_far;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1349,8 +1331,6 @@ void OpenGL::GLStateManager::set_front_face_orientation(const OpenGL::FrontFaceO
     if (state_ptr->front_face != in_orientation)
     {
         state_ptr->front_face = in_orientation;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1359,7 +1339,6 @@ void OpenGL::GLStateManager::set_hint(const OpenGL::HintTarget& in_target,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    bool modified  = false;
     auto state_ptr = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
 
     switch (in_target)
@@ -1369,7 +1348,6 @@ void OpenGL::GLStateManager::set_hint(const OpenGL::HintTarget& in_target,
             if (state_ptr->hint_fragment_shader_derivative != in_mode)
             {
                 state_ptr->hint_fragment_shader_derivative = in_mode;
-                modified                                   = true;
             }
 
             break;
@@ -1380,7 +1358,6 @@ void OpenGL::GLStateManager::set_hint(const OpenGL::HintTarget& in_target,
             if (state_ptr->hint_line_smooth != in_mode)
             {
                 state_ptr->hint_line_smooth = in_mode;
-                modified                    = true;
             }
 
             break;
@@ -1391,7 +1368,6 @@ void OpenGL::GLStateManager::set_hint(const OpenGL::HintTarget& in_target,
             if (state_ptr->hint_polygon_smooth != in_mode)
             {
                 state_ptr->hint_polygon_smooth = in_mode;
-                modified                       = true;
             }
 
             break;
@@ -1402,7 +1378,6 @@ void OpenGL::GLStateManager::set_hint(const OpenGL::HintTarget& in_target,
             if (state_ptr->hint_texture_compression != in_mode)
             {
                 state_ptr->hint_texture_compression = in_mode;
-                modified                            = true;
             }
 
             break;
@@ -1414,10 +1389,6 @@ void OpenGL::GLStateManager::set_hint(const OpenGL::HintTarget& in_target,
         }
     }
 
-    if (modified)
-    {
-        m_snapshot_manager_ptr->update_last_modified_time();
-    }
 }
 
 void OpenGL::GLStateManager::set_line_width(const float& in_width)
@@ -1430,8 +1401,6 @@ void OpenGL::GLStateManager::set_line_width(const float& in_width)
     if (fabs(state_ptr->line_width - in_width) > 1e-5f)
     {
         state_ptr->line_width = in_width;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1444,8 +1413,6 @@ void OpenGL::GLStateManager::set_logic_op(const OpenGL::LogicOpMode& in_mode)
     if (state_ptr->logic_op_mode != in_mode)
     {
         state_ptr->logic_op_mode = in_mode;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1506,9 +1473,7 @@ void OpenGL::GLStateManager::set_point_property(const OpenGL::PointProperty&    
                                     reinterpret_cast<char*>(state_ptr) + prop_map_iterator->second.value_offset);
     }
 
-    /* TODO: if (modified) */
     {
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1522,8 +1487,6 @@ void OpenGL::GLStateManager::set_point_size(const float& in_size)
     if (fabs(state_ptr->point_size - in_size) > 1e-5f)
     {
         state_ptr->point_size = in_size;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1536,8 +1499,6 @@ void OpenGL::GLStateManager::set_polygon_mode(const OpenGL::PolygonMode& in_mode
     if (state_ptr->polygon_mode != in_mode)
     {
         state_ptr->polygon_mode = in_mode;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1553,8 +1514,6 @@ void OpenGL::GLStateManager::set_polygon_offset(const float& in_factor,
     {
         state_ptr->polygon_offset_factor = in_factor;
         state_ptr->polygon_offset_units  = in_units;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1570,8 +1529,6 @@ void OpenGL::GLStateManager::set_sample_coverage(const float& in_value,
     {
         state_ptr->is_sample_coverage_invert_enabled = in_invert;
         state_ptr->sample_coverage_value             = in_value;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1593,8 +1550,6 @@ void OpenGL::GLStateManager::set_scissor(const int32_t& in_x,
         state_ptr->scissor_box[1] = in_y;
         state_ptr->scissor_box[2] = static_cast<int32_t>(in_width);
         state_ptr->scissor_box[3] = static_cast<int32_t>(in_height);
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1619,8 +1574,6 @@ void OpenGL::GLStateManager::set_stencil_function(const OpenGL::StencilFunction&
         state_ptr->stencil_reference_value_front = in_ref;
         state_ptr->stencil_value_mask_back       = in_mask;
         state_ptr->stencil_value_mask_front      = in_mask;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1635,8 +1588,6 @@ void OpenGL::GLStateManager::set_stencil_mask(const uint32_t& in_mask)
     {
         state_ptr->stencil_writemask_back  = in_mask;
         state_ptr->stencil_writemask_front = in_mask;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1661,8 +1612,6 @@ void OpenGL::GLStateManager::set_stencil_operations(const OpenGL::StencilOperati
         state_ptr->stencil_op_pass_depth_fail_front = in_zfail;
         state_ptr->stencil_op_pass_depth_pass_back  = in_zpass;
         state_ptr->stencil_op_pass_depth_pass_front = in_zpass;
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 
@@ -1671,8 +1620,7 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                                                  const GLuint&                in_texture_id)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
-    bool modified               = false;
+
     auto state_ptr              = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
     auto texture_unit_state_ptr = state_ptr->texture_unit_to_state_ptr_map.at(in_n_texture_unit).get();
 
@@ -1686,7 +1634,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_1d != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_1d = in_texture_id;
-                    modified                           = true;
                 }
 
                 break;
@@ -1697,7 +1644,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_1d_array != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_1d_array = in_texture_id;
-                    modified                                 = true;
                 }
 
                 break;
@@ -1708,7 +1654,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_2d != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_2d = in_texture_id;
-                    modified                           = true;
                 }
 
                 break;
@@ -1719,7 +1664,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_2d_array != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_2d_array = in_texture_id;
-                    modified                                 = true;
                 }
 
                 break;
@@ -1730,7 +1674,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_2d_multisample != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_2d_multisample = in_texture_id;
-                    modified                                       = true;
                 }
 
                 break;
@@ -1741,7 +1684,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_2d_multisample_array != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_2d_multisample_array = in_texture_id;
-                    modified                                             = true;
                 }
 
                 break;
@@ -1752,7 +1694,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_3d != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_3d = in_texture_id;
-                    modified                           = true;
                 }
 
                 break;
@@ -1761,7 +1702,7 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
             case OpenGL::TextureTarget::Cube_Map:
             {
                 texture_unit_state_ptr->binding_cube_map = in_texture_id;
-                modified                                 = true;
+
 
                 break;
             }
@@ -1771,7 +1712,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_rectangle != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_rectangle = in_texture_id;
-                    modified                                  = true;
                 }
 
                 break;
@@ -1782,7 +1722,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_cube_map_negative_x != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_cube_map_negative_x = in_texture_id;
-                    modified                                  = true;
                 }
 
                 break;
@@ -1793,7 +1732,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_cube_map_negative_y != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_cube_map_negative_y = in_texture_id;
-                    modified                                  = true;
                 }
 
                 break;
@@ -1804,7 +1742,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_cube_map_negative_z != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_cube_map_negative_z = in_texture_id;
-                    modified                                  = true;
                 }
 
                 break;
@@ -1815,7 +1752,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_cube_map_positive_x != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_cube_map_positive_x = in_texture_id;
-                    modified                                  = true;
                 }
 
                 break;
@@ -1826,7 +1762,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_cube_map_positive_y != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_cube_map_positive_y = in_texture_id;
-                    modified                                  = true;
                 }
 
                 break;
@@ -1837,7 +1772,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_cube_map_positive_z != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_cube_map_positive_z = in_texture_id;
-                    modified                                  = true;
                 }
 
                 break;
@@ -1848,7 +1782,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                 if (texture_unit_state_ptr->binding_texture_buffer != in_texture_id)
                 {
                     texture_unit_state_ptr->binding_texture_buffer = in_texture_id;
-                    modified                                       = true;
                 }
 
                 break;
@@ -1861,10 +1794,6 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
         }
     }
 
-    if (modified)
-    {
-        m_snapshot_manager_ptr->update_last_modified_time();
-    }
 }
 
 void OpenGL::GLStateManager::set_viewport(const int32_t& in_x,
@@ -1885,8 +1814,6 @@ void OpenGL::GLStateManager::set_viewport(const int32_t& in_x,
         state_ptr->viewport[1] = in_y;
         state_ptr->viewport[2] = static_cast<int32_t>(in_width);
         state_ptr->viewport[3] = static_cast<int32_t>(in_height);
-
-        m_snapshot_manager_ptr->update_last_modified_time();
     }
 }
 

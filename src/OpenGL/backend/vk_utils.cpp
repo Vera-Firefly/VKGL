@@ -125,8 +125,8 @@ Anvil::CullModeFlags OpenGL::VKUtils::get_anvil_cull_mode_flags_for_cull_face_mo
     switch (in_cull_face_mode)
     {
         case OpenGL::CullMode::Back:       result = Anvil::CullModeFlagBits::BACK_BIT;       break;
-        case OpenGL::CullMode::Front:      result = Anvil::CullModeFlagBits::FRONT_AND_BACK; break;
-        case OpenGL::CullMode::Front_Back: result = Anvil::CullModeFlagBits::FRONT_BIT;      break;
+        case OpenGL::CullMode::Front:      result = Anvil::CullModeFlagBits::FRONT_BIT;      break;
+        case OpenGL::CullMode::Front_Back: result = Anvil::CullModeFlagBits::FRONT_AND_BACK; break;
 
         default:
         {
@@ -351,7 +351,9 @@ Anvil::BufferUsageFlags OpenGL::VKUtils::get_buffer_usage_flags_for_gl_buffer(co
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    Anvil::BufferUsageFlags result = Anvil::BufferUsageFlagBits::TRANSFER_SRC_BIT | Anvil::BufferUsageFlagBits::TRANSFER_DST_BIT;
+    // A GL buffer can be rebound as vertex, index or uniform storage after a GPU copy.
+    Anvil::BufferUsageFlags result = Anvil::BufferUsageFlagBits::TRANSFER_SRC_BIT | Anvil::BufferUsageFlagBits::TRANSFER_DST_BIT |
+        Anvil::BufferUsageFlagBits::VERTEX_BUFFER_BIT | Anvil::BufferUsageFlagBits::INDEX_BUFFER_BIT | Anvil::BufferUsageFlagBits::UNIFORM_BUFFER_BIT;
 
     vkgl_assert(in_buffer_targets_ptr != nullptr);
 
@@ -606,9 +608,9 @@ Anvil::CompareOp OpenGL::VKUtils::get_anvil_compare_op_for_compare_function(cons
 	{
 		case OpenGL::TextureCompareFunction::Always:		result = Anvil::CompareOp::ALWAYS;		break;
 		case OpenGL::TextureCompareFunction::Equal:		result = Anvil::CompareOp::EQUAL;		break;
-		case OpenGL::TextureCompareFunction::GEqual:		result = Anvil::CompareOp::EQUAL;		break;
+		case OpenGL::TextureCompareFunction::GEqual:		result = Anvil::CompareOp::GREATER_OR_EQUAL;		break;
 		case OpenGL::TextureCompareFunction::Greater:		result = Anvil::CompareOp::GREATER;		break;
-		case OpenGL::TextureCompareFunction::LEqual:		result = Anvil::CompareOp::EQUAL;		break;
+		case OpenGL::TextureCompareFunction::LEqual:		result = Anvil::CompareOp::LESS_OR_EQUAL;		break;
 		case OpenGL::TextureCompareFunction::Less:		result = Anvil::CompareOp::LESS;		break;
 		case OpenGL::TextureCompareFunction::Never:		result = Anvil::CompareOp::NEVER;		break;
 		case OpenGL::TextureCompareFunction::NotEqual:		result = Anvil::CompareOp::NOT_EQUAL;		break;

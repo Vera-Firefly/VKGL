@@ -26,6 +26,7 @@ namespace OpenGL
 {
     /* Forward declarations */
     class  Context;
+    class  SyncObject;
     struct DispatchTable;
     class  GLBufferManager;
     class  GLFramebufferManager;

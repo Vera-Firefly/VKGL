@@ -3,6 +3,7 @@
  * This code is licensed under MIT license (see LICENSE.txt for details)
  */
 #include "Common/macros.h"
+#include <algorithm>
 #include "OpenGL/backend/vk_image_manager.h"
 #include "OpenGL/backend/vk_format_manager.h"
 #include "OpenGL/backend/vk_frame_graph.h"
@@ -102,6 +103,8 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                         
                         vkgl_assert(texture_mip_states_ptr != nullptr);
                         
+                        if (!texture_mip_states_ptr || texture_mip_states_ptr->empty() || !texture_state_ptr)
+                            return new_reference_ptr;
                         {
                         	texture_mip_state_ptr = texture_mip_states_ptr->at(0).get();
                         }
@@ -132,8 +135,8 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                     }
                     
                     std::shared_ptr<Anvil::Image> new_image_ptr;
-                    Anvil::ImageViewUniquePtr new_image_view_ptr;
-                    Anvil::SamplerUniquePtr new_sampler_ptr;
+                    std::shared_ptr<Anvil::ImageView> new_image_view_ptr;
+                    std::shared_ptr<Anvil::Sampler> new_sampler_ptr;
 
                     // Sampler/state snapshots share the image itself, including its memory owner.
                     // Rebinding a borrowed MemoryBlock to a fresh image loses ownership and contents.
@@ -156,23 +159,35 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                         m_backend_ptr->get_frame_graph_ptr()->register_image(new_image_ptr);
                     }
 
-                    new_image_view_ptr = create_vk_image_view(in_id, new_image_ptr.get(), texture_state_ptr);
-                	
-                	if (tot_texture_state_ptr == nullptr 				||
-                		//*tot_texture_state_ptr != *texture_state_ptr) ||
-                		memcmp(tot_texture_state_ptr,
-                				texture_state_ptr,
-                				sizeof(OpenGL::TextureState) ) != 0)
-                	{
-                        new_sampler_ptr 	= create_vk_sampler(in_id,
-                    												in_frontend_time_marker);
-                    }
-                    else
-                    {
-                        new_sampler_ptr 	= create_vk_sampler(in_id,
-                    												in_frontend_time_marker);
-                    }
-                    
+                    const bool same_view = same_storage && tot_texture_state_ptr &&
+                        tot_texture_state_ptr->swizzle_r == texture_state_ptr->swizzle_r &&
+                        tot_texture_state_ptr->swizzle_g == texture_state_ptr->swizzle_g &&
+                        tot_texture_state_ptr->swizzle_b == texture_state_ptr->swizzle_b &&
+                        tot_texture_state_ptr->swizzle_a == texture_state_ptr->swizzle_a &&
+                        tot_texture_state_ptr->base_level == texture_state_ptr->base_level &&
+                        tot_texture_state_ptr->max_level == texture_state_ptr->max_level &&
+                        (tot_texture_state_ptr->min_filter == TextureMinFilter::Nearest ||
+                         tot_texture_state_ptr->min_filter == TextureMinFilter::Linear) ==
+                        (texture_state_ptr->min_filter == TextureMinFilter::Nearest ||
+                         texture_state_ptr->min_filter == TextureMinFilter::Linear);
+                    new_image_view_ptr = same_view ? tot_image_iterator->second->image_view_ptr :
+                        std::shared_ptr<Anvil::ImageView>(create_vk_image_view(in_id, new_image_ptr.get(), texture_state_ptr).release());
+                    const bool same_sampler = tot_texture_state_ptr &&
+                        tot_texture_state_ptr->mag_filter == texture_state_ptr->mag_filter &&
+                        tot_texture_state_ptr->min_filter == texture_state_ptr->min_filter &&
+                        tot_texture_state_ptr->wrap_s == texture_state_ptr->wrap_s &&
+                        tot_texture_state_ptr->wrap_t == texture_state_ptr->wrap_t &&
+                        tot_texture_state_ptr->wrap_r == texture_state_ptr->wrap_r &&
+                        tot_texture_state_ptr->lod_bias == texture_state_ptr->lod_bias &&
+                        tot_texture_state_ptr->compare_mode == texture_state_ptr->compare_mode &&
+                        tot_texture_state_ptr->compare_function == texture_state_ptr->compare_function &&
+                        tot_texture_state_ptr->min_lod == texture_state_ptr->min_lod &&
+                        tot_texture_state_ptr->max_lod == texture_state_ptr->max_lod &&
+                        std::equal(tot_texture_state_ptr->border_color, tot_texture_state_ptr->border_color + 4,
+                            texture_state_ptr->border_color);
+                    new_sampler_ptr = same_sampler ? tot_image_iterator->second->sampler_ptr :
+                        std::shared_ptr<Anvil::Sampler>(create_vk_sampler(in_id, in_frontend_time_marker).release());
+
                     vkgl_assert(new_image_ptr 		!= nullptr);
                     vkgl_assert(new_image_view_ptr != nullptr);
                     vkgl_assert(new_sampler_ptr 	!= nullptr);
@@ -193,7 +208,12 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                     );
                     vkgl_assert(image_data_ptr->image_map[in_frontend_time_marker] != nullptr);
         
+                    if (same_storage)
+                        image_data_ptr->image_map.at(in_frontend_time_marker)->attachment_views = tot_image_iterator->second->attachment_views;
+                    auto previous = image_data_ptr->image_map.find(image_data_ptr->tot_image_time_marker);
                     image_data_ptr->tot_image_time_marker = in_frontend_time_marker;
+                    if (previous != image_data_ptr->image_map.end() && previous->first != in_frontend_time_marker && !previous->second->reference_count)
+                        image_data_ptr->image_map.erase(previous);
                 }
                 
                 break;
@@ -227,7 +247,7 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                     }
                     
                     std::shared_ptr<Anvil::Image> new_image_ptr;
-                    Anvil::ImageViewUniquePtr new_image_view_ptr;
+                    std::shared_ptr<Anvil::ImageView> new_image_view_ptr;
                     if (tot_renderbuffer_state_ptr &&
                         tot_renderbuffer_state_ptr->width == renderbuffer_state_ptr->width &&
                         tot_renderbuffer_state_ptr->height == renderbuffer_state_ptr->height &&
@@ -244,9 +264,10 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                         m_backend_ptr->get_frame_graph_ptr()->register_image(new_image_ptr);
                     }
 
-                	new_image_view_ptr = create_vk_image_view(in_id,
-                													new_image_ptr.get() );
-                	
+                    new_image_view_ptr = tot_renderbuffer_state_ptr &&
+                        new_image_ptr == tot_image_iterator->second->image_ptr ? tot_image_iterator->second->image_view_ptr :
+                        std::shared_ptr<Anvil::ImageView>(create_vk_image_view(in_id, new_image_ptr.get()).release());
+
                     vkgl_assert(new_image_ptr 		!= nullptr);
                     vkgl_assert(new_image_view_ptr != nullptr);
                     
@@ -261,7 +282,10 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                     );
                     vkgl_assert(image_data_ptr->image_map[in_frontend_time_marker] != nullptr);
         
+                    auto previous = image_data_ptr->image_map.find(image_data_ptr->tot_image_time_marker);
                     image_data_ptr->tot_image_time_marker = in_frontend_time_marker;
+                    if (previous != image_data_ptr->image_map.end() && previous->first != in_frontend_time_marker && !previous->second->reference_count)
+                        image_data_ptr->image_map.erase(previous);
                 }
                 
                 break;
@@ -529,7 +553,7 @@ Anvil::ImageView* OpenGL::VKImageManager::get_attachment_view(const OpenGL::VKIm
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto& payload = in_reference_ptr->get_payload();
     auto& props = m_images.at(ImageMapKey(payload.id, payload.frontend_object_creation_time_marker))->image_map.at(payload.backend_image_creation_time_marker);
-    auto& view = props->attachment_views[std::make_pair(in_mip, in_layer)];
+    auto& view = (*props->attachment_views)[std::make_pair(in_mip, in_layer)];
     if (!view)
     {
         auto image = props->image_ptr.get();
@@ -561,6 +585,8 @@ Anvil::ImageViewUniquePtr OpenGL::VKImageManager::create_vk_image_view(const GLu
     {
     	format_aspects |= current_format_aspect;
     }
+    if ((format_aspects & Anvil::ImageAspectFlagBits::DEPTH_BIT) != 0)
+        format_aspects = Anvil::ImageAspectFlagBits::DEPTH_BIT;
     
     uint32_t base_level = 0, level_count = in_image_ptr->get_n_mipmaps();
     if (texture_state) {
@@ -572,6 +598,17 @@ Anvil::ImageViewUniquePtr OpenGL::VKImageManager::create_vk_image_view(const GLu
         if (texture_state->min_filter == OpenGL::TextureMinFilter::Nearest ||
             texture_state->min_filter == OpenGL::TextureMinFilter::Linear) level_count = 1;
     }
+    const auto swizzle = [](OpenGL::TextureSwizzle component) {
+        switch (component) {
+            case OpenGL::TextureSwizzle::Red: return Anvil::ComponentSwizzle::R;
+            case OpenGL::TextureSwizzle::Green: return Anvil::ComponentSwizzle::G;
+            case OpenGL::TextureSwizzle::Blue: return Anvil::ComponentSwizzle::B;
+            case OpenGL::TextureSwizzle::Alpha: return Anvil::ComponentSwizzle::A;
+            case OpenGL::TextureSwizzle::Zero: return Anvil::ComponentSwizzle::ZERO;
+            case OpenGL::TextureSwizzle::One: return Anvil::ComponentSwizzle::ONE;
+            default: return Anvil::ComponentSwizzle::IDENTITY;
+        }
+    };
     create_info_ptr = Anvil::ImageViewCreateInfo::create_2D(device_ptr,
                                                              in_image_ptr,
                                                              0,                 /*in_n_base_layer*/
@@ -579,10 +616,10 @@ Anvil::ImageViewUniquePtr OpenGL::VKImageManager::create_vk_image_view(const GLu
                                                              level_count,
                                                              format_aspects,
                                                              format,
-                                                             Anvil::ComponentSwizzle::IDENTITY,
-                                                             Anvil::ComponentSwizzle::IDENTITY,
-                                                             Anvil::ComponentSwizzle::IDENTITY,
-                                                             Anvil::ComponentSwizzle::IDENTITY);
+                                                             texture_state ? swizzle(texture_state->swizzle_r) : Anvil::ComponentSwizzle::IDENTITY,
+                                                             texture_state ? swizzle(texture_state->swizzle_g) : Anvil::ComponentSwizzle::IDENTITY,
+                                                             texture_state ? swizzle(texture_state->swizzle_b) : Anvil::ComponentSwizzle::IDENTITY,
+                                                             texture_state ? swizzle(texture_state->swizzle_a) : Anvil::ComponentSwizzle::IDENTITY);
 
     vkgl_assert(create_info_ptr != nullptr);
 
@@ -703,14 +740,7 @@ uint32_t OpenGL::VKImageManager::get_n_references(const ImageData* in_image_data
     FUN_ENTRY(DEBUG_DEPTH);
     
     /* NOTE: This function assumes m_mutex is locked! */
-    uint32_t result = 0;
-
-    for (const auto& current_image_props : in_image_data_ptr->image_map)
-    {
-        result += static_cast<uint32_t>(current_image_props.second->reference_ptrs.size() );
-    }
-
-    return result;
+    return in_image_data_ptr->reference_count;
 }
 
 OpenGL::TimeMarker OpenGL::VKImageManager::get_tot_image_time_marker(const GLuint&             in_id,
@@ -737,7 +767,8 @@ void OpenGL::VKImageManager::on_reference_created(ImageData*                in_i
 
     if (image_iterator != in_image_data_ptr->image_map.end() )
     {
-        image_iterator->second->reference_ptrs.push_back(in_reference_ptr);
+        ++image_iterator->second->reference_count;
+        ++in_image_data_ptr->reference_count;
     }
 }
 
@@ -749,29 +780,16 @@ void OpenGL::VKImageManager::on_reference_destroyed(ImageData*                in
     std::lock_guard<std::mutex> lock           (m_mutex);
     auto                        image_iterator(in_image_data_ptr->image_map.find(in_reference_ptr->get_payload().backend_image_creation_time_marker) );
 
-    if (image_iterator != in_image_data_ptr->image_map.end() )
-    {
-        auto ref_iterator = std::find(image_iterator->second->reference_ptrs.begin(),
-                                      image_iterator->second->reference_ptrs.end(),
-                                      in_reference_ptr);
-
-        if (ref_iterator != image_iterator->second->reference_ptrs.end() )
-        {
-            image_iterator->second->reference_ptrs.erase(ref_iterator);
-        }
+    if (image_iterator != in_image_data_ptr->image_map.end()) {
+        vkgl_assert(image_iterator->second->reference_count > 0);
+        --image_iterator->second->reference_count;
+        --in_image_data_ptr->reference_count;
+        if (!image_iterator->second->reference_count &&
+            image_iterator->first != in_image_data_ptr->tot_image_time_marker)
+            in_image_data_ptr->image_map.erase(image_iterator);
     }
 
-    // Retain snapshots still referenced by queued GPU work and always advance.
-    for (auto it = in_image_data_ptr->image_map.begin(); it != in_image_data_ptr->image_map.end();)
-    {
-        if (it->first != in_image_data_ptr->tot_image_time_marker && it->second->reference_ptrs.empty())
-            it = in_image_data_ptr->image_map.erase(it);
-        else
-            ++it;
-    }
-
-    if (get_n_references(in_image_data_ptr)   == 0 &&
-        in_image_data_ptr->has_been_destroyed)
+    if (in_image_data_ptr->has_been_destroyed && !in_image_data_ptr->reference_count)
     {
         /* This image can be safely released. */
         const auto key             = ImageMapKey  (in_reference_ptr->get_payload().id,

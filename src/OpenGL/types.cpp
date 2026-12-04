@@ -273,6 +273,13 @@ OpenGL::ContextState::ContextState(IContextObjectManagers* in_frontend_object_ma
     :texture_image_units     (in_limits_ptr->get_max_texture_image_units() ),
      user_clip_planes_enabled(in_limits_ptr->get_max_clip_distances     (), false)
 {
+    vertex_constant_types.resize(in_limits_ptr->get_max_vertex_attribs(), GetSetArgumentType::Float);
+    vertex_constants = std::make_shared<UniformBufferSnapshot>();
+    vertex_constants->bytes.resize(vertex_constant_types.size() * 16);
+    for (size_t i = 0; i < vertex_constant_types.size(); ++i) {
+        const float one = 1.0f;
+        memcpy(vertex_constants->bytes.data() + i * 16 + 12, &one, sizeof(one));
+    }
     constexpr uint32_t n_max_stencil_bits = 8; /* todo: extract this info from vk backend */
 
     vkgl_assert(in_limits_ptr->get_max_draw_buffers() <= 8);
@@ -385,21 +392,6 @@ OpenGL::ContextState::ContextState(IContextObjectManagers* in_frontend_object_ma
     is_program_point_size_enabled = false;
     polygon_mode                  = PolygonMode::Fill;
 
-    for (const auto& current_indexed_target : g_indexed_buffer_targets)
-    {
-        const auto n_max_bindings = (current_indexed_target == OpenGL::BufferTarget::Transform_Feedback_Buffer) ? in_limits_ptr->get_max_transform_feedback_separate_attribs()
-                                                                                                                : in_limits_ptr->get_max_uniform_buffer_bindings            ();
-
-        for (uint32_t n_binding = 0;
-                      n_binding < n_max_bindings;
-                    ++n_binding)
-        {
-            indexed_buffer_proxy_binding_ptrs[IndexedBufferTarget(current_indexed_target, n_binding)] = IndexedBufferBinding(in_frontend_object_managers_ptr->get_buffer_manager_ptr()->get_default_object_reference(),
-                                                                                                                             0,  /* in_start_offset */
-                                                                                                                             0); /* in_size         */
-        }
-    }
-
     for (const auto& current_nonindexed_target : g_nonindexed_buffer_targets)
     {
         nonindexed_buffer_proxy_binding_ptrs[current_nonindexed_target] = in_frontend_object_managers_ptr->get_buffer_manager_ptr()->get_default_object_reference();
@@ -416,62 +408,7 @@ OpenGL::ContextState::ContextState(const OpenGL::ContextState&   in_context_stat
                                    const bool&                   in_convert_from_proxy_to_nonproxy,
                                    const IContextObjectManagers* in_frontend_object_managers_ptr)
 {
-    *this = in_context_state;
-
-    if (in_convert_from_proxy_to_nonproxy)
-    {
-        auto buffer_frontend_manager_ptr  = in_frontend_object_managers_ptr->get_buffer_manager_ptr      ();
-        auto fb_frontend_manager_ptr      = in_frontend_object_managers_ptr->get_framebuffer_manager_ptr ();
-        auto program_frontend_manager_ptr = in_frontend_object_managers_ptr->get_program_manager_ptr     ();
-        auto rb_frontend_manager_ptr      = in_frontend_object_managers_ptr->get_renderbuffer_manager_ptr();
-        auto vao_frontend_manager_ptr     = in_frontend_object_managers_ptr->get_vao_manager_ptr         ();
-
-        if (draw_framebuffer_proxy_reference_ptr != nullptr)
-        {
-            draw_framebuffer_proxy_reference_ptr = fb_frontend_manager_ptr->acquire_current_latest_snapshot_reference(draw_framebuffer_proxy_reference_ptr->get_payload().id);
-        }
-
-        if (read_framebuffer_proxy_reference_ptr != nullptr)
-        {
-            read_framebuffer_proxy_reference_ptr = fb_frontend_manager_ptr->acquire_current_latest_snapshot_reference(read_framebuffer_proxy_reference_ptr->get_payload().id);
-        }
-
-        if (renderbuffer_proxy_reference_ptr != nullptr)
-        {
-            renderbuffer_proxy_reference_ptr = rb_frontend_manager_ptr->acquire_current_latest_snapshot_reference(renderbuffer_proxy_reference_ptr->get_payload().id);
-        }
-
-        if (program_proxy_reference_ptr != nullptr)
-        {
-            program_proxy_reference_ptr = program_frontend_manager_ptr->acquire_current_latest_snapshot_reference(program_proxy_reference_ptr->get_payload().id);
-        }
-
-        if (renderbuffer_proxy_reference_ptr != nullptr)
-        {
-            renderbuffer_proxy_reference_ptr = rb_frontend_manager_ptr->acquire_current_latest_snapshot_reference(renderbuffer_proxy_reference_ptr->get_payload().id);
-        }
-
-        if (vao_proxy_reference_ptr != nullptr)
-        {
-            vao_proxy_reference_ptr = vao_frontend_manager_ptr->acquire_current_latest_snapshot_reference(vao_proxy_reference_ptr->get_payload().id);
-        }
-
-        for (auto& current_indexed_proxy_binding_ptr : indexed_buffer_proxy_binding_ptrs)
-        {
-            if (current_indexed_proxy_binding_ptr.second.reference_ptr != nullptr)
-            {
-                current_indexed_proxy_binding_ptr.second.reference_ptr = buffer_frontend_manager_ptr->acquire_current_latest_snapshot_reference(current_indexed_proxy_binding_ptr.second.reference_ptr->get_payload().id);
-            }
-        }
-
-        for (auto& current_nonindexed_proxy_binding_ptr : nonindexed_buffer_proxy_binding_ptrs)
-        {
-            if (current_nonindexed_proxy_binding_ptr.second != nullptr)
-            {
-                current_nonindexed_proxy_binding_ptr.second = buffer_frontend_manager_ptr->acquire_current_latest_snapshot_reference(current_nonindexed_proxy_binding_ptr.second->get_payload().id);
-            }
-        }
-    }
+    copy_from(in_context_state, in_convert_from_proxy_to_nonproxy, in_frontend_object_managers_ptr);
 }
 
 OpenGL::ContextState::~ContextState()
@@ -480,7 +417,6 @@ OpenGL::ContextState::~ContextState()
     read_framebuffer_proxy_reference_ptr.reset();
     renderbuffer_proxy_reference_ptr.reset    ();
     program_proxy_reference_ptr.reset         ();
-    renderbuffer_proxy_reference_ptr.reset    ();
     vao_proxy_reference_ptr.reset             ();
 
     indexed_buffer_proxy_binding_ptrs.clear   ();
@@ -490,25 +426,39 @@ OpenGL::ContextState::~ContextState()
 
 OpenGL::ContextState& OpenGL::ContextState::operator=(const OpenGL::ContextState& in_context_state)
 {
-    /* GL references need extra care.. */
-    draw_framebuffer_proxy_reference_ptr = (in_context_state.draw_framebuffer_proxy_reference_ptr != nullptr) ? in_context_state.draw_framebuffer_proxy_reference_ptr->clone() : nullptr;
-    read_framebuffer_proxy_reference_ptr = (in_context_state.read_framebuffer_proxy_reference_ptr != nullptr) ? in_context_state.read_framebuffer_proxy_reference_ptr->clone() : nullptr;
-    renderbuffer_proxy_reference_ptr     = (in_context_state.renderbuffer_proxy_reference_ptr     != nullptr) ? in_context_state.renderbuffer_proxy_reference_ptr->clone    () : nullptr;
-    program_proxy_reference_ptr          = (in_context_state.program_proxy_reference_ptr          != nullptr) ? in_context_state.program_proxy_reference_ptr->clone         () : nullptr;
-    renderbuffer_proxy_reference_ptr     = (in_context_state.renderbuffer_proxy_reference_ptr     != nullptr) ? in_context_state.renderbuffer_proxy_reference_ptr->clone    () : nullptr;
-    vao_proxy_reference_ptr              = (in_context_state.vao_proxy_reference_ptr              != nullptr) ? in_context_state.vao_proxy_reference_ptr->clone             () : nullptr;
+    return copy_from(in_context_state, false, nullptr);
+}
 
-    for (const auto& current_nonindexed_buffer_binding : in_context_state.nonindexed_buffer_proxy_binding_ptrs)
-    {
-        nonindexed_buffer_proxy_binding_ptrs[current_nonindexed_buffer_binding.first] = (current_nonindexed_buffer_binding.second != nullptr) ? current_nonindexed_buffer_binding.second->clone()
-                                                                                                                                              : nullptr;
+OpenGL::ContextState& OpenGL::ContextState::copy_from(const ContextState& in_context_state, bool resolve,
+                                                     const IContextObjectManagers* managers)
+{
+    if (this == &in_context_state) return *this;
+    vertex_constants = in_context_state.vertex_constants;
+    vertex_constant_types = in_context_state.vertex_constant_types;
+    auto copy_reference = [resolve](const auto& reference, auto* manager) {
+        using Pointer = typename std::decay<decltype(reference)>::type;
+        if (!reference) return Pointer(nullptr, std::default_delete<typename Pointer::element_type>());
+        return resolve ? manager->acquire_current_latest_snapshot_reference(reference->get_payload().id) : reference->clone();
+    };
+    draw_framebuffer_proxy_reference_ptr = copy_reference(in_context_state.draw_framebuffer_proxy_reference_ptr, managers ? managers->get_framebuffer_manager_ptr() : nullptr);
+    read_framebuffer_proxy_reference_ptr = copy_reference(in_context_state.read_framebuffer_proxy_reference_ptr, managers ? managers->get_framebuffer_manager_ptr() : nullptr);
+    renderbuffer_proxy_reference_ptr = copy_reference(in_context_state.renderbuffer_proxy_reference_ptr, managers ? managers->get_renderbuffer_manager_ptr() : nullptr);
+    program_proxy_reference_ptr = copy_reference(in_context_state.program_proxy_reference_ptr, managers ? managers->get_program_manager_ptr() : nullptr);
+    vao_proxy_reference_ptr = copy_reference(in_context_state.vao_proxy_reference_ptr, managers ? managers->get_vao_manager_ptr() : nullptr);
+    nonindexed_buffer_proxy_binding_ptrs.clear();
+    for (const auto& binding : in_context_state.nonindexed_buffer_proxy_binding_ptrs)
+        nonindexed_buffer_proxy_binding_ptrs[binding.first] = copy_reference(binding.second, managers ? managers->get_buffer_manager_ptr() : nullptr);
+    indexed_buffer_proxy_binding_ptrs.clear();
+    for (const auto& binding : in_context_state.indexed_buffer_proxy_binding_ptrs) {
+        auto& destination = indexed_buffer_proxy_binding_ptrs[binding.first];
+        destination.start_offset = binding.second.start_offset;
+        destination.size = binding.second.size;
+        destination.reference_ptr = copy_reference(binding.second.reference_ptr, managers ? managers->get_buffer_manager_ptr() : nullptr);
     }
-
-    for (const auto& current_texture_unit_to_state_ptr_map_item : in_context_state.texture_unit_to_state_ptr_map)
-    {
-        texture_unit_to_state_ptr_map[current_texture_unit_to_state_ptr_map_item.first].reset(
-            new OpenGL::TextureUnitState(*current_texture_unit_to_state_ptr_map_item.second)
-        );
+    texture_unit_to_state_ptr_map.clear();
+    for (const auto& item : in_context_state.texture_unit_to_state_ptr_map) {
+        auto& destination = texture_unit_to_state_ptr_map[item.first];
+        destination.reset(new OpenGL::TextureUnitState(*item.second));
     }
 
     /* Arrays.. */
@@ -529,7 +479,6 @@ OpenGL::ContextState& OpenGL::ContextState::operator=(const OpenGL::ContextState
            sizeof(viewport) );
 
     /* Follow with trivial copy ops.. */
-    indexed_buffer_proxy_binding_ptrs = in_context_state.indexed_buffer_proxy_binding_ptrs;
 
     is_primitive_restart_enabled = in_context_state.is_primitive_restart_enabled;
     primitive_restart_index      = in_context_state.primitive_restart_index;
@@ -591,6 +540,7 @@ OpenGL::ContextState& OpenGL::ContextState::operator=(const OpenGL::ContextState
     blend_func_src_rgb          = in_context_state.blend_func_src_rgb;
     depth_function              = in_context_state.depth_function;
     is_blend_enabled            = in_context_state.is_blend_enabled;
+    draw_buffer_blend           = in_context_state.draw_buffer_blend;
     is_color_logic_op_enabled   = in_context_state.is_color_logic_op_enabled;
     is_depth_test_enabled       = in_context_state.is_depth_test_enabled;
     is_dither_enabled           = in_context_state.is_dither_enabled;

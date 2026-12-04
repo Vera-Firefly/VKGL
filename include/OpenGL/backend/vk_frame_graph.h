@@ -25,6 +25,7 @@ namespace OpenGL
         void add_node(OpenGL::VKFrameGraphNodeUniquePtr in_node_ptr);
         void execute (const bool&                       in_block_until_finished,
                       VKGL::Fence*                      in_opt_fence_ptr);
+        void retire_present(VKGL::Fence* target);
 
         void on_buffer_deleted     (Anvil::Buffer* in_buffer_ptr);
         void on_image_deleted      (Anvil::Image*  in_image_ptr);
@@ -518,6 +519,7 @@ namespace OpenGL
         struct DescriptorPoolChunk {
             std::shared_ptr<Anvil::DescriptorPool> pool;
             uint32_t remaining = 0;
+            uint32_t capacity = 128;
         };
         std::unordered_map<const Anvil::DescriptorSetGroup*, DescriptorPoolChunk> m_descriptor_pool_chunks;
 

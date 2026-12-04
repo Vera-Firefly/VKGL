@@ -199,16 +199,15 @@ namespace Anvil
 
             if (m_descriptor_sets[in_n_set]->descriptor_set_ptr == nullptr)
             {
-                bake_descriptor_sets();
+                if (!bake_descriptor_sets()) return false;
 
                 anvil_assert(m_descriptor_sets[in_n_set]->descriptor_set_ptr != nullptr);
             }
 
-            m_descriptor_sets[in_n_set]->descriptor_set_ptr->set_binding_array_items(in_binding_index,
+            return m_descriptor_sets[in_n_set]->descriptor_set_ptr->set_binding_array_items(in_binding_index,
                                                                                      in_element_range,
                                                                                      in_elements_ptr);
 
-            return true;
         }
 
         template<typename BindingElementType>
@@ -221,16 +220,15 @@ namespace Anvil
 
             if (m_descriptor_sets[in_n_set]->descriptor_set_ptr == nullptr)
             {
-                bake_descriptor_sets();
+                if (!bake_descriptor_sets()) return false;
 
                 anvil_assert(m_descriptor_sets[in_n_set]->descriptor_set_ptr != nullptr);
             }
 
-            m_descriptor_sets[in_n_set]->descriptor_set_ptr->set_binding_array_items(in_binding_index,
+            return m_descriptor_sets[in_n_set]->descriptor_set_ptr->set_binding_array_items(in_binding_index,
                                                                                      in_element_range,
                                                                                      in_elements_ptr_ptr);
 
-            return true;
         }
 
         /** TODO

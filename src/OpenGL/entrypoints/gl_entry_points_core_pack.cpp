@@ -1,6 +1,35 @@
 // Core OpenGL
 
 #include "OpenGL/entrypoints/gl_entry_points_pack.h"
+#include "OpenGL/frontend/gl_state_manager.h"
+
+namespace {
+template<bool Write, class T>
+bool texture_swizzle(OpenGL::Context* context, GLenum target, GLenum pname, T* values,
+                     OpenGL::GetSetArgumentType type)
+{
+    if (pname != GL_TEXTURE_SWIZZLE_RGBA) return false;
+    if (!values) return true;
+    const auto texture_target = OpenGL::Utils::get_texture_target_for_gl_enum(target);
+    const OpenGL::TextureProperty properties[] = {
+        OpenGL::TextureProperty::Texture_Swizzle_R, OpenGL::TextureProperty::Texture_Swizzle_G,
+        OpenGL::TextureProperty::Texture_Swizzle_B, OpenGL::TextureProperty::Texture_Swizzle_A};
+    if constexpr (Write) {
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto value = static_cast<GLenum>(values[i]);
+            if (value != GL_RED && value != GL_GREEN && value != GL_BLUE && value != GL_ALPHA && value != GL_ZERO && value != GL_ONE) {
+                static_cast<OpenGL::IContextObjectManagers*>(context)->get_state_manager_ptr()->set_error(OpenGL::ErrorCode::Invalid_Enum);
+                return true;
+            }
+        }
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        if constexpr (Write) context->set_texture_parameter(texture_target, properties[i], type, values + i);
+        else context->get_texture_parameter(texture_target, properties[i], type, values + i);
+    }
+    return true;
+}
+}
 
 
 
@@ -80,6 +109,10 @@ void OpenGL::vkglScissor (GLint x, GLint y, GLsizei width, GLsizei height){
 void OpenGL::vkglTexParameterf (GLenum target, GLenum pname, GLfloat param){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
+    if (pname == GL_TEXTURE_SWIZZLE_RGBA) {
+        static_cast<OpenGL::IContextObjectManagers*>(in_context_p)->get_state_manager_ptr()->set_error(OpenGL::ErrorCode::Invalid_Enum);
+        return;
+    }
 
     const auto pname_vkgl  = OpenGL::Utils::get_texture_property_for_gl_enum(   pname);
     const auto target_vkgl = OpenGL::Utils::get_texture_target_for_gl_enum  (   target);
@@ -94,6 +127,7 @@ void OpenGL::vkglTexParameterf (GLenum target, GLenum pname, GLfloat param){
 void OpenGL::vkglTexParameterfv (GLenum target, GLenum pname, const GLfloat *params){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
+    if (texture_swizzle<true>(in_context_p, target, pname, params, OpenGL::GetSetArgumentType::Float)) return;
 
     const auto pname_vkgl  = OpenGL::Utils::get_texture_property_for_gl_enum(   pname);
     const auto target_vkgl = OpenGL::Utils::get_texture_target_for_gl_enum  (   target);
@@ -108,6 +142,10 @@ void OpenGL::vkglTexParameterfv (GLenum target, GLenum pname, const GLfloat *par
 void OpenGL::vkglTexParameteri (GLenum target, GLenum pname, GLint param){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
+    if (pname == GL_TEXTURE_SWIZZLE_RGBA) {
+        static_cast<OpenGL::IContextObjectManagers*>(in_context_p)->get_state_manager_ptr()->set_error(OpenGL::ErrorCode::Invalid_Enum);
+        return;
+    }
 
     const auto pname_vkgl  = OpenGL::Utils::get_texture_property_for_gl_enum(   pname);
     const auto target_vkgl = OpenGL::Utils::get_texture_target_for_gl_enum  (   target);
@@ -122,6 +160,7 @@ void OpenGL::vkglTexParameteri (GLenum target, GLenum pname, GLint param){
 void OpenGL::vkglTexParameteriv (GLenum target, GLenum pname, const GLint *params){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
+    if (texture_swizzle<true>(in_context_p, target, pname, params, OpenGL::GetSetArgumentType::Int)) return;
 
     const auto pname_vkgl  = OpenGL::Utils::get_texture_property_for_gl_enum(   pname);
     const auto target_vkgl = OpenGL::Utils::get_texture_target_for_gl_enum  (   target);
@@ -485,6 +524,7 @@ void OpenGL::vkglGetTexImage (GLenum target, GLint level, GLenum format, GLenum 
 void OpenGL::vkglGetTexParameterfv (GLenum target, GLenum pname, GLfloat *params){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
+    if (texture_swizzle<false>(in_context_p, target, pname, params, OpenGL::GetSetArgumentType::Float)) return;
 
     const auto pname_vkgl  = OpenGL::Utils::get_texture_property_for_gl_enum(   pname);
     const auto target_vkgl = OpenGL::Utils::get_texture_target_for_gl_enum  (   target);
@@ -499,6 +539,7 @@ void OpenGL::vkglGetTexParameterfv (GLenum target, GLenum pname, GLfloat *params
 void OpenGL::vkglGetTexParameteriv (GLenum target, GLenum pname, GLint *params){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
+    if (texture_swizzle<false>(in_context_p, target, pname, params, OpenGL::GetSetArgumentType::Int)) return;
 
     const auto pname_vkgl  = OpenGL::Utils::get_texture_property_for_gl_enum(   pname);
     const auto target_vkgl = OpenGL::Utils::get_texture_target_for_gl_enum  (   target);
@@ -3318,6 +3359,7 @@ void OpenGL::vkglUniform4uiv (GLint location, GLsizei count, const GLuint *value
 void OpenGL::vkglTexParameterIiv (GLenum target, GLenum pname, const GLint *params){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
+    if (texture_swizzle<true>(in_context_p, target, pname, params, OpenGL::GetSetArgumentType::Int)) return;
 
     const auto pname_vkgl  = OpenGL::Utils::get_texture_property_for_gl_enum(   pname);
     const auto target_vkgl = OpenGL::Utils::get_texture_target_for_gl_enum  (   target);
@@ -3332,6 +3374,7 @@ void OpenGL::vkglTexParameterIiv (GLenum target, GLenum pname, const GLint *para
 void OpenGL::vkglTexParameterIuiv (GLenum target, GLenum pname, const GLuint *params){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
+    if (texture_swizzle<true>(in_context_p, target, pname, params, OpenGL::GetSetArgumentType::Unsigned_Int)) return;
 
     const auto pname_vkgl  = OpenGL::Utils::get_texture_property_for_gl_enum(   pname);
     const auto target_vkgl = OpenGL::Utils::get_texture_target_for_gl_enum  (   target);
@@ -3346,6 +3389,7 @@ void OpenGL::vkglTexParameterIuiv (GLenum target, GLenum pname, const GLuint *pa
 void OpenGL::vkglGetTexParameterIiv (GLenum target, GLenum pname, GLint *params){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
+    if (texture_swizzle<false>(in_context_p, target, pname, params, OpenGL::GetSetArgumentType::Int)) return;
 
     const auto pname_vkgl  = OpenGL::Utils::get_texture_property_for_gl_enum(   pname);
     const auto target_vkgl = OpenGL::Utils::get_texture_target_for_gl_enum (   target);
@@ -3360,6 +3404,7 @@ void OpenGL::vkglGetTexParameterIiv (GLenum target, GLenum pname, GLint *params)
 void OpenGL::vkglGetTexParameterIuiv (GLenum target, GLenum pname, GLuint *params){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
+    if (texture_swizzle<false>(in_context_p, target, pname, params, OpenGL::GetSetArgumentType::Unsigned_Int)) return;
 
     const auto pname_vkgl  = OpenGL::Utils::get_texture_property_for_gl_enum(   pname);
     const auto target_vkgl = OpenGL::Utils::get_texture_target_for_gl_enum (   target);
@@ -4003,9 +4048,12 @@ GLsync OpenGL::vkglFenceSync (GLenum condition, GLbitfield flags){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
 
-    const auto condition_vkgl = OpenGL::Utils::get_sync_condition_for_gl_enum(   condition);
-
-    vkgl_assert(   flags == 0);
+    if (condition != GL_SYNC_GPU_COMMANDS_COMPLETE || flags != 0) {
+        static_cast<OpenGL::IContextObjectManagers*>(in_context_p)->get_state_manager_ptr()->set_error(condition != GL_SYNC_GPU_COMMANDS_COMPLETE ?
+            OpenGL::ErrorCode::Invalid_Enum : OpenGL::ErrorCode::Invalid_Value);
+        return nullptr;
+    }
+    const auto condition_vkgl = OpenGL::Utils::get_sync_condition_for_gl_enum(condition);
 
     return in_context_p->fence_sync(condition_vkgl);
 
@@ -4031,6 +4079,11 @@ GLenum OpenGL::vkglClientWaitSync (GLsync sync, GLbitfield flags, GLuint64 timeo
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
 
+    if (flags & ~GL_SYNC_FLUSH_COMMANDS_BIT) {
+        static_cast<OpenGL::IContextObjectManagers*>(in_context_p)->get_state_manager_ptr()->set_error(OpenGL::ErrorCode::Invalid_Value);
+        return GL_WAIT_FAILED;
+    }
+
     const auto flags_vkgl = OpenGL::Utils::get_wait_sync_bits_for_gl_enum(   flags);
     const auto result     = in_context_p->client_wait_sync             (   sync,
                                                                           flags_vkgl,
@@ -4044,7 +4097,10 @@ void OpenGL::vkglWaitSync (GLsync sync, GLbitfield flags, GLuint64 timeout){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
 
-    vkgl_assert(   flags == 0);
+    if (flags != 0) {
+        static_cast<OpenGL::IContextObjectManagers*>(in_context_p)->get_state_manager_ptr()->set_error(OpenGL::ErrorCode::Invalid_Value);
+        return;
+    }
 
     in_context_p->wait_sync(   sync,
                                  timeout);
@@ -4066,8 +4122,6 @@ void OpenGL::vkglGetInteger64v (GLenum pname, GLint64 *data){
 void OpenGL::vkglGetSynciv (GLsync sync, GLenum pname, GLsizei bufSize, GLsizei *length, GLint *values){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
-
-    const auto pname_vkgl = OpenGL::Utils::get_sync_property_for_gl_enum(   pname);
 
     in_context_p->get_sync_property(   sync,
                                          pname,
@@ -4416,33 +4470,31 @@ void OpenGL::vkglMinSampleShading (GLfloat value){
 void OpenGL::vkglBlendEquationi (GLuint buf, GLenum mode){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
-
-
-
+    in_context_p->get_state_manager_ptr()->set_blend_equations(Utils::get_blend_equation_for_gl_enum(mode),
+        Utils::get_blend_equation_for_gl_enum(mode), buf);
 }
 
 void OpenGL::vkglBlendEquationSeparatei (GLuint buf, GLenum modeRGB, GLenum modeAlpha){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
-
-
-
+    in_context_p->get_state_manager_ptr()->set_blend_equations(Utils::get_blend_equation_for_gl_enum(modeRGB),
+        Utils::get_blend_equation_for_gl_enum(modeAlpha), buf);
 }
 
 void OpenGL::vkglBlendFunci (GLuint buf, GLenum src, GLenum dst){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
-
-
-
+    in_context_p->get_state_manager_ptr()->set_blend_factors(Utils::get_blend_function_for_gl_enum(src),
+        Utils::get_blend_function_for_gl_enum(dst), Utils::get_blend_function_for_gl_enum(src),
+        Utils::get_blend_function_for_gl_enum(dst), buf);
 }
 
 void OpenGL::vkglBlendFuncSeparatei (GLuint buf, GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha){
     FUN_ENTRY(DEBUG_DEPTH);
     GET_CONTEXT(in_context_p)
-
-
-
+    in_context_p->get_state_manager_ptr()->set_blend_factors(Utils::get_blend_function_for_gl_enum(srcRGB),
+        Utils::get_blend_function_for_gl_enum(dstRGB), Utils::get_blend_function_for_gl_enum(srcAlpha),
+        Utils::get_blend_function_for_gl_enum(dstAlpha), buf);
 }
 
 void OpenGL::vkglDrawArraysIndirect (GLenum mode, const void *indirect){

@@ -5,6 +5,7 @@
 #include <cstdint>
 
 namespace OpenGL { namespace DrawGeometry {
+struct IndexedRange { int32_t count; uint32_t offset; int32_t base_vertex; };
 struct Rect { int32_t x, y; uint32_t width, height; };
 
 inline Rect scissor(uint32_t width, uint32_t height, bool presenting,

@@ -38,11 +38,7 @@ OpenGL::GLProgramManager::Program::Program(OpenGL::GLShaderManager*             
         );
     }
 
-    if (in_program.post_link_data_ptr != nullptr)
-    {
-        post_link_data_ptr.reset(new PostLinkData(*in_program.post_link_data_ptr) );
-        vkgl_assert(post_link_data_ptr != nullptr);
-    }
+    executable = in_program.executable;
 
     /* Rest of the stuff is trivial. */
     cached_attribute_location_bindings = in_program.cached_attribute_location_bindings;
@@ -56,8 +52,9 @@ OpenGL::GLProgramManager::Program::Program(OpenGL::GLShaderManager*             
 
     delete_status   = in_program.delete_status;
     validate_status = in_program.validate_status;
+    validation_log = in_program.validation_log;
+    has_validation_log = in_program.has_validation_log;
 
-    spirv_blob_id = in_program.spirv_blob_id;
 }
 
 OpenGL::GLProgramManager::Program& OpenGL::GLProgramManager::Program::operator=(const OpenGL::GLProgramManager::Program& in_program)
@@ -76,22 +73,7 @@ OpenGL::GLProgramManager::Program& OpenGL::GLProgramManager::Program::operator=(
         );
     }
 
-    if (in_program.post_link_data_ptr != nullptr)
-    {
-        if (post_link_data_ptr == nullptr)
-        {
-            post_link_data_ptr.reset(new PostLinkData(*in_program.post_link_data_ptr) );
-            vkgl_assert(post_link_data_ptr != nullptr);
-        }
-        else
-        {
-            *post_link_data_ptr = *in_program.post_link_data_ptr;
-        }
-    }
-    else
-    {
-        post_link_data_ptr.reset();
-    }
+    executable = in_program.executable;
 
     /* Rest of the stuff is trivial. */
     cached_attribute_location_bindings = in_program.cached_attribute_location_bindings;
@@ -105,8 +87,9 @@ OpenGL::GLProgramManager::Program& OpenGL::GLProgramManager::Program::operator=(
 
     delete_status   = in_program.delete_status;
     validate_status = in_program.validate_status;
+    validation_log = in_program.validation_log;
+    has_validation_log = in_program.has_validation_log;
 
-    spirv_blob_id = in_program.spirv_blob_id;
 
     return *this;
 }
@@ -115,20 +98,10 @@ const OpenGL::PostLinkData* OpenGL::GLProgramManager::Program::get_post_link_dat
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    if (spirv_blob_id      != UINT32_MAX &&
-        post_link_data_ptr == nullptr)
-    {
-        /* Program is being linked in one of the worker threads. Block until the process finishes and we are assigned post-link struct instance */
-        auto spirv_manager_ptr = in_backend_ptr->get_spirv_manager_ptr();
-
-        spirv_manager_ptr->get_program_link_status(spirv_blob_id,
-                                                   nullptr,  /* out_status_ptr   */
-                                                   nullptr); /* out_link_log_ptr */
-
-        vkgl_assert(post_link_data_ptr != nullptr);
-    }
-
-    return post_link_data_ptr.get();
+    if (executable->spirv_blob_id != UINT32_MAX)
+        in_backend_ptr->get_spirv_manager_ptr()->get_program_link_status(
+            executable->spirv_blob_id, nullptr, nullptr);
+    return executable->post_link_data_ptr.get();
 }
 
 OpenGL::GLProgramManager::GLProgramManager(OpenGL::IContextObjectManagers* in_frontend_object_managers_ptr,
@@ -148,6 +121,21 @@ OpenGL::GLProgramManager::~GLProgramManager()
     FUN_ENTRY(DEBUG_DEPTH);
     
     /* Stub - everything is handled by the base class. */
+}
+
+void OpenGL::GLProgramManager::on_object_deleted(const GLuint& in_id)
+{
+    m_backend_ptr->get_spirv_manager_ptr()->unregister_program(in_id);
+}
+
+void OpenGL::GLProgramManager::set_validation_result(GLuint id, bool valid, std::string log)
+{
+    auto program = get_program_ptr(id, nullptr);
+    if (!program) return;
+    program->validate_status = valid;
+    program->validation_log = std::move(log);
+    program->has_validation_log = true;
+    update_last_modified_time(id);
 }
 
 bool OpenGL::GLProgramManager::attach_shader(const GLuint&              in_program,
@@ -894,7 +882,8 @@ bool OpenGL::GLProgramManager::get_program_info_log(const GLuint&             in
 
     post_link_data_ptr = program_ptr->get_post_link_data(m_backend_ptr);
 
-    *out_result_ptr = (post_link_data_ptr != nullptr && post_link_data_ptr->link_log.size() > 0) ? &post_link_data_ptr->link_log.at(0)
+    *out_result_ptr = program_ptr->has_validation_log ? program_ptr->validation_log.c_str() :
+                     (post_link_data_ptr != nullptr && post_link_data_ptr->link_log.size() > 0) ? &post_link_data_ptr->link_log.at(0)
                                                                                                  : "";
 
     result = true;
@@ -1049,11 +1038,12 @@ bool OpenGL::GLProgramManager::get_program_property(const GLuint&               
 
         case OpenGL::ProgramProperty::Info_Log_Length:
         {
-            helper_data.uint32 = (post_link_data_ptr != nullptr) ? static_cast<uint32_t>(post_link_data_ptr->link_log.length() + 1 /* terminator */)
+            helper_data.uint32 = program_ptr->has_validation_log ?
+                (program_ptr->validation_log.empty() ? 0 : uint32_t(program_ptr->validation_log.size() + 1)) :
+                (post_link_data_ptr != nullptr && !post_link_data_ptr->link_log.empty()) ? static_cast<uint32_t>(post_link_data_ptr->link_log.length() + 1 /* terminator */)
                                                                  : 0;
 
-            src_data_ptr  = (helper_data.uint32 > 1) ? &helper_data.uint32
-                                                     : nullptr;
+            src_data_ptr  = &helper_data.uint32;
             src_data_type = OpenGL::GetSetArgumentType::Unsigned_Int;
 
             break;
@@ -1063,11 +1053,11 @@ bool OpenGL::GLProgramManager::get_program_property(const GLuint&               
         {
             helper_data.uint32 = false;
 
-            if (program_ptr->spirv_blob_id != UINT32_MAX)
+            if (program_ptr->executable->spirv_blob_id != UINT32_MAX)
             {
                 bool link_status = false;
 
-                m_backend_ptr->get_spirv_manager_ptr()->get_program_link_status(program_ptr->spirv_blob_id,
+                m_backend_ptr->get_spirv_manager_ptr()->get_program_link_status(program_ptr->executable->spirv_blob_id,
                                                                                &link_status,
                                                                                 nullptr); /* out_link_log_ptr */
 
@@ -1120,6 +1110,10 @@ const OpenGL::GLProgramManager::Program* OpenGL::GLProgramManager::get_program_p
 OpenGL::GLProgramManager::Program* OpenGL::GLProgramManager::get_program_ptr(const GLuint&             in_id,
                                                                              const OpenGL::TimeMarker* in_opt_time_marker_ptr)
 {
+    if (in_opt_time_marker_ptr == nullptr) {
+        const auto* current = static_cast<const GLProgramManager*>(this)->get_program_ptr(in_id, nullptr);
+        if (current) current->get_post_link_data(m_backend_ptr);
+    }
     return reinterpret_cast<OpenGL::GLProgramManager::Program*>(get_internal_object_props_ptr(in_id,
                                                                                               in_opt_time_marker_ptr) );
 }
@@ -1155,8 +1149,6 @@ bool OpenGL::GLProgramManager::get_uniform_block_index(const GLuint&            
 
     if (iterator == post_link_data_ptr->active_uniform_block_by_name_map.end() )
     {
-        vkgl_assert(iterator != post_link_data_ptr->active_uniform_block_by_name_map.end() );
-
         goto end;
     }
 
@@ -1233,6 +1225,30 @@ end:
     return result;
 }
 
+bool OpenGL::GLProgramManager::get_program_backend_spirv_blob_id(const GLuint& in_program,
+                                                               const OpenGL::TimeMarker* in_time_marker,
+                                                               OpenGL::SPIRVBlobID* out_blob_id) const
+{
+    if (!has_object(in_program)) return false;
+    const auto* program = get_program_ptr(in_program, in_time_marker);
+    if (!program || program->executable->spirv_blob_id == UINT32_MAX) return false;
+    if (out_blob_id) *out_blob_id = program->executable->spirv_blob_id;
+    return true;
+}
+
+void OpenGL::GLProgramManager::begin_link(const GLuint& in_program)
+{
+    // Complete pending writes before copying the previous executable into a snapshot.
+    const auto* previous = static_cast<const GLProgramManager*>(this)->get_program_ptr(in_program, nullptr);
+    if (previous) previous->get_post_link_data(m_backend_ptr);
+    auto* program = get_program_ptr(in_program, nullptr);
+    program->executable = std::make_shared<Program::Executable>();
+    program->validate_status = false;
+    program->has_validation_log = false;
+    program->validation_log.clear();
+    update_last_modified_time(in_program);
+}
+
 void OpenGL::GLProgramManager::set_program_backend_spirv_blob_id(const GLuint&              in_program,
                                                                  const OpenGL::TimeMarker*  in_opt_time_marker_ptr,
                                                                  const OpenGL::SPIRVBlobID& in_spirv_blob_id)
@@ -1250,8 +1266,8 @@ void OpenGL::GLProgramManager::set_program_backend_spirv_blob_id(const GLuint&  
     }
 
     /* NOTE: No need for a snapshot bump here because SPIR-V blob ID is an INTERNAL state. */
-    vkgl_assert(program_ptr->spirv_blob_id == UINT32_MAX);
-    program_ptr->spirv_blob_id = in_spirv_blob_id;
+    vkgl_assert(program_ptr->executable->spirv_blob_id == UINT32_MAX);
+    program_ptr->executable->spirv_blob_id = in_spirv_blob_id;
 
 end:
     ;
@@ -1297,7 +1313,7 @@ void OpenGL::GLProgramManager::set_program_post_link_data_ptr(const GLuint&     
     }
 
     /* NOTE: No need for a snapshot bump here because post-link data is an INTERNAL state. */
-    vkgl_assert(program_ptr->spirv_blob_id != UINT32_MAX);
+    vkgl_assert(program_ptr->executable->spirv_blob_id != UINT32_MAX);
     vkgl_assert(in_post_link_data_ptr      != nullptr);
 
     program_ptr->set_post_link_data(std::move(in_post_link_data_ptr) );

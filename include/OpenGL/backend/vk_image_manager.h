@@ -49,14 +49,15 @@ namespace OpenGL
             RenderbufferState						renderbuffer_state;
             
             std::shared_ptr<Anvil::Image>                  image_ptr;
-            Anvil::ImageViewUniquePtr                  image_view_ptr;
-            std::map<std::pair<uint32_t, uint32_t>, Anvil::ImageViewUniquePtr> attachment_views;
-            Anvil::SamplerUniquePtr                  sampler_ptr;
-            std::vector<OpenGL::VKImageReference*> reference_ptrs;
+            std::shared_ptr<Anvil::ImageView> image_view_ptr;
+            std::shared_ptr<std::map<std::pair<uint32_t, uint32_t>, Anvil::ImageViewUniquePtr>> attachment_views =
+                std::make_shared<std::map<std::pair<uint32_t, uint32_t>, Anvil::ImageViewUniquePtr>>();
+            std::shared_ptr<Anvil::Sampler> sampler_ptr;
+            uint32_t reference_count = 0;
 
-            ImageProps(std::shared_ptr<Anvil::Image> 	in_image_ptr,
-            			Anvil::ImageViewUniquePtr in_image_view_ptr,
-            			Anvil::SamplerUniquePtr 	in_sampler_ptr,
+            ImageProps(std::shared_ptr<Anvil::Image>    in_image_ptr,
+                        std::shared_ptr<Anvil::ImageView> in_image_view_ptr,
+                        std::shared_ptr<Anvil::Sampler> in_sampler_ptr,
             			const uint32_t*				in_n_mipmaps,
             			const uint32_t*				in_n_layers,
             			const TextureMipState*			in_texture_mip_state_ptr,
@@ -72,8 +73,8 @@ namespace OpenGL
                 /* Stub */
             }
             
-            ImageProps(std::shared_ptr<Anvil::Image> 	in_image_ptr,
-            			Anvil::ImageViewUniquePtr in_image_view_ptr,
+            ImageProps(std::shared_ptr<Anvil::Image>    in_image_ptr,
+                        std::shared_ptr<Anvil::ImageView> in_image_view_ptr,
             			const RenderbufferState*	in_renderbuffer_state_ptr)
                 :renderbuffer_state	(*in_renderbuffer_state_ptr),
                 image_ptr		(std::move(in_image_ptr) ),
@@ -94,6 +95,7 @@ namespace OpenGL
             std::map<OpenGL::TimeMarker, ImagePropsUniquePtr> image_map;
 
             OpenGL::TimeMarker tot_image_time_marker;
+            uint32_t reference_count = 0;
             bool               		has_been_destroyed;
             OpenGL::ObjectType		frontend_object_type;
 

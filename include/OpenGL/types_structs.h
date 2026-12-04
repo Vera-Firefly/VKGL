@@ -272,7 +272,7 @@ namespace OpenGL
 	
 	} FpeState;
 
-    // Shared until glUniform changes the bytes. Draws retain the old version
+    // Uniform and constant vertex data use copy-on-write snapshots. Draws retain each version
     // until their submission completes; its Vulkan storage is created by the backend.
     struct UniformBufferSnapshot
     {
@@ -992,8 +992,17 @@ namespace OpenGL
         bool     unpack_swap_bytes = false;
     };
 
+    struct DrawBufferBlendState {
+        bool enabled = false;
+        BlendEquation rgb = BlendEquation::Function_Add, alpha = BlendEquation::Function_Add;
+        BlendFunction src_rgb = BlendFunction::One, dst_rgb = BlendFunction::Zero;
+        BlendFunction src_alpha = BlendFunction::One, dst_alpha = BlendFunction::Zero;
+    };
+
     typedef struct ContextState
     {
+        std::shared_ptr<UniformBufferSnapshot> vertex_constants;
+        std::vector<GetSetArgumentType> vertex_constant_types;
         bool    is_primitive_restart_enabled;
         int32_t primitive_restart_index;
 
@@ -1058,6 +1067,7 @@ namespace OpenGL
         OpenGL::BlendFunction blend_func_src_rgb;
         OpenGL::DepthFunction depth_function;
         bool                  is_blend_enabled;
+        std::array<DrawBufferBlendState, 8> draw_buffer_blend;
         bool                  is_color_logic_op_enabled;
         bool                  is_depth_test_enabled;
         bool                  is_dither_enabled;
@@ -1108,6 +1118,8 @@ namespace OpenGL
                                 const bool&                   in_convert_from_proxy_to_nonproxy,
                                 const IContextObjectManagers* in_frontend_object_managers_ptr);
         ContextState& operator=(const ContextState&           in_context_state);
+        ContextState& copy_from(const ContextState& state, bool resolve,
+                                const IContextObjectManagers* managers);
 
         ~ContextState();
     } ContextState;

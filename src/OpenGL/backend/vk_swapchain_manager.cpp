@@ -22,6 +22,9 @@
 #include "OpenGL/frontend/snapshot_manager.h"
 #include "Common/logger.h"
 #include "Common/macros.h"
+#if defined(__ANDROID__)
+#include <android/native_window.h>
+#endif
 
 OpenGL::VKSwapchainManager::VKSwapchainManager(OpenGL::IBackend*                    in_backend_ptr,
                                                const uint32_t&                      in_n_swapchain_images,
@@ -62,6 +65,20 @@ OpenGL::VKSwapchainReferenceUniquePtr OpenGL::VKSwapchainManager::acquire_swapch
 
         goto end;
     }
+
+    #if defined(__ANDROID__)
+    if (internal_swapchain_data_iterator != m_time_marker_to_internal_swapchain_data_map.end())
+    {
+        auto window = static_cast<ANativeWindow*>(snapshot_ptr->window_handle);
+        const int width = ANativeWindow_getWidth(window);
+        const int height = ANativeWindow_getHeight(window);
+        auto surface = internal_swapchain_data_iterator->second->rendering_surface_ptr.get();
+        if (width > 0 && height > 0 &&
+            (surface->get_width() != static_cast<uint32_t>(width) ||
+             surface->get_height() != static_cast<uint32_t>(height)))
+            m_should_recreate_swapchain = true;
+    }
+    #endif
 
     if (internal_swapchain_data_iterator == m_time_marker_to_internal_swapchain_data_map.end() ||
         m_should_recreate_swapchain)

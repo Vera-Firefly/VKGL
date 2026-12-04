@@ -108,6 +108,12 @@ namespace OpenGL
                                        const GLuint& in_uniform_block_index,
                                        const GLuint& in_uniform_block_binding);
 
+        bool get_program_backend_spirv_blob_id(const GLuint& in_program,
+                                               const OpenGL::TimeMarker* in_time_marker,
+                                               OpenGL::SPIRVBlobID* out_blob_id) const;
+        void begin_link(const GLuint& in_program);
+        void set_validation_result(GLuint program, bool valid, std::string log);
+
         void get_program_post_link_data_ptr   (const GLuint&              in_program,
                                                const OpenGL::TimeMarker*  in_opt_time_marker_ptr,
                                                const PostLinkData**       out_post_link_data_ptr_ptr) const;
@@ -126,6 +132,7 @@ namespace OpenGL
 
     protected:
         /* Protected functions */
+        void on_object_deleted(const GLuint& in_id) final;
         std::unique_ptr<void, std::function<void(void*)> > clone_internal_data_object (const void* in_ptr,
                                                                                        const bool& in_convert_from_proxy_to_nonproxy) final;
         void                                               copy_internal_data_object  (const void* in_src_ptr,
@@ -149,8 +156,14 @@ namespace OpenGL
 
             bool delete_status;
             bool validate_status;
+            std::string validation_log;
+            bool has_validation_log = false;
 
-            OpenGL::SPIRVBlobID spirv_blob_id;
+            struct Executable {
+                OpenGL::SPIRVBlobID spirv_blob_id = UINT32_MAX;
+                PostLinkDataUniquePtr post_link_data_ptr;
+            };
+            std::shared_ptr<Executable> executable;
 
             const PostLinkData* get_post_link_data(IBackendGLCallbacks* in_backend_ptr) const;
 
@@ -158,15 +171,15 @@ namespace OpenGL
             {
                 vkgl_assert(in_post_link_data_ptr != nullptr);
 
-                post_link_data_ptr = std::move(in_post_link_data_ptr);
+                executable->post_link_data_ptr = std::move(in_post_link_data_ptr);
             }
 
             Program()
                 :delete_status        (false),
-                 spirv_blob_id        (UINT32_MAX),
+                 executable           (std::make_shared<Executable>()),
                  tf_buffer_mode       (OpenGL::TransformFeedbackBufferMode::Interleaved_Attribs),
                  tf_varying_max_length(0),
-                 validate_status      (true) /* TODO */
+                 validate_status      (false)
             {
                 /* Stub */
             }
@@ -175,9 +188,6 @@ namespace OpenGL
                                const Program&           in_program,
                                const bool&              in_should_convert_proxy_refs_to_nonproxy);
             Program& operator=(const Program&           in_program);
-
-        private:
-            PostLinkDataUniquePtr post_link_data_ptr;
 
         } Program;
 

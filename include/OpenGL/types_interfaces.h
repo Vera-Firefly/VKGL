@@ -52,6 +52,7 @@ namespace OpenGL
         }
 
         virtual VKSPIRVManager* get_spirv_manager_ptr() const = 0;
+        virtual void release_frontend_references() = 0;
 
         virtual void on_objects_created  (const OpenGL::ObjectType& in_object_type,
                                           const uint32_t&           in_n_ids,
@@ -96,7 +97,7 @@ namespace OpenGL
         virtual void draw_elements      (const OpenGL::DrawCallMode&      in_mode,
                                          const GLsizei&                   in_count,
                                          const OpenGL::DrawCallIndexType& in_type,
-                                         const void*                      in_indices) = 0;
+                                         const void*                      in_indices, GLint base_vertex = 0, GLsizei instances = 1) = 0;
         virtual void draw_range_elements(const OpenGL::DrawCallMode&      in_mode,
                                          const GLuint&                    in_start,
                                          const GLuint&                    in_end,
@@ -112,9 +113,14 @@ namespace OpenGL
                                          const OpenGL::DrawCallIndexType& in_type,
                                          const void* const*               in_indices_ptr,
                                          const GLsizei&                   in_drawcount) = 0;
+        virtual void multi_draw_elements_base_vertex(DrawCallMode mode, const GLsizei* counts,
+            DrawCallIndexType type, const void* const* indices, GLsizei drawcount, const GLint* vertices) = 0;
 
         virtual void finish()                              = 0;
         virtual void flush (VKGL::Fence* in_opt_fence_ptr) = 0;
+        virtual void fence_sync(std::shared_ptr<SyncObject> sync) = 0;
+        virtual void blit_framebuffer(const int32_t* source, const int32_t* destination,
+                                      BlitMaskBits mask, BlitFilter filter) = 0;
 
         virtual void clear                   (const OpenGL::ClearBufferBits& in_buffers_to_clear) = 0;
         virtual void get_compressed_tex_image(const GLuint&                  in_id,

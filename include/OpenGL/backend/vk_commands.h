@@ -7,6 +7,7 @@
 
 #include "Common/macros.h"
 #include "OpenGL/types.h"
+#include "OpenGL/draw_geometry.h"
 #include "OpenGL/frontend/gl_reference.h"
 #include <vector>
 
@@ -18,6 +19,7 @@ namespace OpenGL
         BUFFER_DATA,
         BUFFER_SUB_DATA,
         CLEAR,
+        BLIT_FRAMEBUFFER,
         COMPRESSED_TEX_IMAGE_1D,
         COMPRESSED_TEX_IMAGE_2D,
         COMPRESSED_TEX_IMAGE_3D,
@@ -34,6 +36,7 @@ namespace OpenGL
         DRAW_ELEMENTS,
         DRAW_RANGE_ELEMENTS,
         FINISH,
+        FENCE_SYNC,
         FLUSH,
         FLUSH_MAPPED_BUFFER_RANGE,
         GET_BUFFER_SUB_DATA,
@@ -43,6 +46,7 @@ namespace OpenGL
         MULTI_DRAW_ARRAYS,
         MULTI_DRAW_ELEMENTS,
         PRESENT,
+        RETIRE_PRESENT,
         READ_PIXELS,
         TEX_IMAGE_1D,
         TEX_IMAGE_2D,
@@ -86,6 +90,13 @@ namespace OpenGL
 
     typedef std::unique_ptr<CommandBase, std::function<void(CommandBase*) > > CommandBaseUniquePtr;
 
+    struct RetirePresentCommand : CommandBase {
+        VKGL::Fence* target;
+        VKGL::Fence* completion;
+        RetirePresentCommand(VKGL::Fence* frame, VKGL::Fence* done)
+            : CommandBase(CommandType::RETIRE_PRESENT), target(frame), completion(done) {}
+    };
+
     struct UploadTexture2DCommand : public CommandBase {
         GLTextureReferenceUniquePtr texture;
         uint32_t level, width, height;
@@ -96,6 +107,12 @@ namespace OpenGL
                                int32_t offset_y, uint32_t w, uint32_t h, std::vector<uint8_t> data)
             :CommandBase(CommandType::UPLOAD_TEXTURE_2D), texture(std::move(reference)),
              level(mip), width(w), height(h), x(offset_x), y(offset_y), bytes(std::move(data)) {}
+    };
+
+    struct FenceSyncCommand : public CommandBase {
+        std::shared_ptr<SyncObject> sync;
+        explicit FenceSyncCommand(std::shared_ptr<SyncObject> value)
+            : CommandBase(CommandType::FENCE_SYNC), sync(std::move(value)) {}
     };
 
     struct AcquireSwapchainImageCommand : public CommandBase
@@ -148,6 +165,19 @@ namespace OpenGL
         {
             /* NOTE: Backend must not be fed references pointing to ToT snapshots (since it's out-of-sync with frontend) */
             vkgl_assert(buffer_reference_ptr->get_payload().time_marker != OpenGL::LATEST_SNAPSHOT_AVAILABLE);
+        }
+    };
+
+    struct BlitFramebufferCommand : public CommandBase {
+        GLContextStateReferenceUniquePtr state;
+        int32_t source[4], destination[4];
+        BlitMaskBits mask;
+        BlitFilter filter;
+        BlitFramebufferCommand(GLContextStateReferenceUniquePtr snapshot, const int32_t* src,
+                               const int32_t* dst, BlitMaskBits bits, BlitFilter interpolation)
+            : CommandBase(CommandType::BLIT_FRAMEBUFFER), state(std::move(snapshot)), mask(bits), filter(interpolation) {
+            std::copy(src, src + 4, source);
+            std::copy(dst, dst + 4, destination);
         }
     };
 
@@ -507,6 +537,7 @@ namespace OpenGL
 
     struct CopyTexSubImage2DCommand : public CommandBase
     {
+        GLContextStateReferenceUniquePtr state;
         GLsizei                             height;
         GLint                               level;
         OpenGL::ReadBuffer                  read_buffer_state_at_call_time;
@@ -608,6 +639,9 @@ namespace OpenGL
 
     struct DrawElementsCommand : public CommandBase
     {
+        GLint base_vertex;
+        std::vector<OpenGL::DrawGeometry::IndexedRange> ranges;
+        GLsizei instances;
         GLsizei                                          count;
         uint32_t                                         index_buffer_offset;
         OpenGL::DrawCallMode                             mode;
@@ -620,8 +654,9 @@ namespace OpenGL
                             const OpenGL::DrawCallMode&                      in_mode,
                             OpenGL::GLContextStateReferenceUniquePtr         in_state_reference_ptr,
                             OpenGL::GLContextStateBindingReferencesUniquePtr in_state_binding_references_ptr,
-                            const OpenGL::DrawCallIndexType&                 in_type)
+                            const OpenGL::DrawCallIndexType&                 in_type, GLint vertex = 0, GLsizei instance_count = 1)
             :CommandBase                 (CommandType::DRAW_ELEMENTS),
+             base_vertex(vertex), instances(instance_count),
              count                       (in_count),
              index_buffer_offset         (in_index_buffer_offset),
              mode                        (in_mode),
@@ -859,6 +894,16 @@ namespace OpenGL
 
     struct ReadPixelsCommand : public CommandBase
     {
+        struct Result {
+            std::shared_ptr<Anvil::Buffer> staging;
+            std::vector<uint8_t> bytes;
+            uint32_t format = 0;
+            uint32_t texel_size = 0;
+            bool flip_rows = false;
+            bool success = false;
+        };
+        GLContextStateReferenceUniquePtr state;
+        std::shared_ptr<Result> result;
         OpenGL::PixelFormat format;
         size_t              height;
         OpenGL::ReadBuffer  read_buffer_state_at_call_time;
@@ -1114,6 +1159,9 @@ namespace OpenGL
 
     struct GenerateMipmapCommand : public CommandBase
     {
+        VKImageReferenceUniquePtr image;
+        uint32_t base = 0, last = 0;
+        bool linear = false;
         OpenGL::GLTextureReferenceUniquePtr texture_reference_ptr;
 
         GenerateMipmapCommand(OpenGL::GLTextureReferenceUniquePtr in_texture_reference_ptr)

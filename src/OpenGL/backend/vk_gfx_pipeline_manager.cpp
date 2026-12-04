@@ -13,6 +13,7 @@
 #include "OpenGL/backend/vk_spirv_manager.h"
 #include "OpenGL/frontend/gl_vao_manager.h"
 #include "OpenGL/perf_scope.h"
+#include "OpenGL/vertex_input_conversion.h"
 
 
 OpenGL::VKGFXPipelineManager::GLState::GLState()
@@ -99,6 +100,7 @@ OpenGL::VKGFXPipelineManager::GLState::GLState(const OpenGL::ContextState*      
      vao_reference_payload    (in_context_state_binding_refs_ptr->vao_reference_ptr->get_payload    () ),
 
      is_blend_enabled                    (in_context_state_ptr->is_blend_enabled),
+     draw_buffer_blend                   (in_context_state_ptr->draw_buffer_blend),
      is_color_logic_op_enabled           (in_context_state_ptr->is_color_logic_op_enabled),
      is_cull_face_enabled                (in_context_state_ptr->is_cull_face_enabled),
      is_depth_clamp_enabled              (in_context_state_ptr->is_depth_clamp_enabled),
@@ -125,6 +127,7 @@ OpenGL::VKGFXPipelineManager::GLState::GLState(const OpenGL::ContextState*      
 
      depth_range                         {in_context_state_ptr->depth_range[0], in_context_state_ptr->depth_range[1]},
      user_clip_planes_enabled            (in_context_state_ptr->user_clip_planes_enabled),
+     vertex_constant_types               (in_context_state_ptr->vertex_constant_types),
 
      clamp_read_color                    (in_context_state_ptr->clamp_read_color),
      provoking_vertex                    (in_context_state_ptr->provoking_vertex),
@@ -211,6 +214,33 @@ Anvil::GraphicsPipelineCreateInfoUniquePtr OpenGL::VKGFXPipelineManager::GFXPipe
                                                     OpenGL::ShaderType::Vertex,
                                                    &vs_sm_ptr);
 
+        const OpenGL::VertexArrayObjectState* vao = nullptr;
+        in_vao_manager_ptr->get_vao_state_ptr(gl_state.vao_reference_payload.id, &gl_state.vao_reference_payload.time_marker, &vao);
+        VertexInputConversion::Locations conversions;
+        for (uint32_t location = 0; location < vao->vertex_attribute_arrays.size(); ++location) {
+            const auto& attribute = vao->vertex_attribute_arrays[location];
+            if (!attribute.enabled || attribute.integer || attribute.normalized ||
+                attribute.type == VertexAttributeArrayType::Float || attribute.type == VertexAttributeArrayType::Double) continue;
+            const auto format = get_format_for_vaa(attribute);
+            switch (format) {
+                case Anvil::Format::R8_SINT: case Anvil::Format::R8G8_SINT: case Anvil::Format::R8G8B8_SINT: case Anvil::Format::R8G8B8A8_SINT:
+                case Anvil::Format::R16_SINT: case Anvil::Format::R16G16_SINT: case Anvil::Format::R16G16B16_SINT: case Anvil::Format::R16G16B16A16_SINT:
+                case Anvil::Format::R32_SINT: case Anvil::Format::R32G32_SINT: case Anvil::Format::R32G32B32_SINT: case Anvil::Format::R32G32B32A32_SINT:
+                    conversions[location] = true; break;
+                case Anvil::Format::R8_UINT: case Anvil::Format::R8G8_UINT: case Anvil::Format::R8G8B8_UINT: case Anvil::Format::R8G8B8A8_UINT:
+                case Anvil::Format::R16_UINT: case Anvil::Format::R16G16_UINT: case Anvil::Format::R16G16B16_UINT: case Anvil::Format::R16G16B16A16_UINT:
+                case Anvil::Format::R32_UINT: case Anvil::Format::R32G32_UINT: case Anvil::Format::R32G32B32_UINT: case Anvil::Format::R32G32B32A32_UINT:
+                    conversions[location] = false; break;
+                default: break;
+            }
+        }
+        if (!conversions.empty()) {
+            const auto words = VertexInputConversion::rewrite(vs_sm_ptr->get_spirv_blob(), conversions);
+            vertex_input_module = Anvil::ShaderModule::create_from_spirv_blob(device_ptr, words.data(),
+                static_cast<uint32_t>(words.size()), "", "", "", "", "", vs_sm_ptr->get_vs_entrypoint_name());
+            vs_sm_ptr = vertex_input_module.get();
+        }
+
         vkgl_assert(fs_sm_ptr != nullptr &&
                     vs_sm_ptr != nullptr);
 
@@ -282,7 +312,14 @@ Anvil::GraphicsPipelineCreateInfoUniquePtr OpenGL::VKGFXPipelineManager::GFXPipe
                     ++n_binding)
         {
             const auto& current_binding   = vao_state_ptr->vertex_attribute_arrays.at(n_binding);
-            if (!current_binding.enabled) continue;
+            if (!current_binding.enabled) {
+                const auto type = gl_state.vertex_constant_types.at(n_binding);
+                const auto format = type == GetSetArgumentType::Int ? Anvil::Format::R32G32B32A32_SINT :
+                    type == GetSetArgumentType::Unsigned_Int ? Anvil::Format::R32G32B32A32_UINT : Anvil::Format::R32G32B32A32_SFLOAT;
+                const Anvil::VertexInputAttribute attribute(n_binding, format, 0);
+                result_ptr->add_vertex_binding(n_binding, Anvil::VertexInputRate::VERTEX, 0, 1, &attribute);
+                continue;
+            }
             const auto  current_attribute = Anvil::VertexInputAttribute              (n_binding, /* in_location */
                                                                                       get_format_for_vaa(current_binding),
                                                                                       0); // Offset is supplied by vkCmdBindVertexBuffers.
@@ -360,10 +397,11 @@ Anvil::GraphicsPipelineCreateInfoUniquePtr OpenGL::VKGFXPipelineManager::GFXPipe
         rp_info->get_subpass_attachment_properties(in_subpass_id, Anvil::AttachmentType::COLOR, i,
             &attachment, &layout, nullptr, nullptr, &location);
         const auto mask = static_cast<Anvil::ColorComponentFlagBits>((gl_state.color_writemask_for_draw_buffers >> (location * 4)) & 15);
-        result_ptr->set_color_blend_attachment_properties(location, gl_state.is_blend_enabled,
-            blend_op(gl_state.blend_equation_rgb), blend_op(gl_state.blend_equation_alpha),
-            blend_factor(gl_state.blend_func_src_rgb), blend_factor(gl_state.blend_func_dst_rgb),
-            blend_factor(gl_state.blend_func_src_alpha), blend_factor(gl_state.blend_func_dst_alpha), mask);
+        const auto& blend = gl_state.draw_buffer_blend.at(location);
+        result_ptr->set_color_blend_attachment_properties(location, blend.enabled,
+            blend_op(blend.rgb), blend_op(blend.alpha),
+            blend_factor(blend.src_rgb), blend_factor(blend.dst_rgb),
+            blend_factor(blend.src_alpha), blend_factor(blend.dst_alpha), mask);
     }
 
     }
@@ -399,10 +437,12 @@ Anvil::GraphicsPipelineCreateInfoUniquePtr OpenGL::VKGFXPipelineManager::GFXPipe
 
     result_ptr->toggle_alpha_to_coverage(gl_state.is_sample_alpha_to_coverage_enabled);
     result_ptr->toggle_alpha_to_one     (gl_state.is_sample_alpha_to_one_enabled);
-    result_ptr->toggle_depth_bias       (false, /* in_should_enable              */
-                                         0.0f,  /* in_depth_bias_constant_factor */
-                                         0.0f,  /* in_depth_bias_clamp           */
-                                         0.0f); /* in_depth_bias_factor          */
+    {
+        const bool polygon_offset_enabled = gl_state.polygon_mode == OpenGL::PolygonMode::Fill ? gl_state.is_polygon_offset_fill_enabled
+                                          : gl_state.polygon_mode == OpenGL::PolygonMode::Line ? gl_state.is_polygon_offset_line_enabled
+                                                                                              : gl_state.is_polygon_offset_point_enabled;
+        result_ptr->toggle_depth_bias(polygon_offset_enabled, gl_state.polygon_offset_units, 0.0f, gl_state.polygon_offset_factor);
+    }
     result_ptr->toggle_depth_bounds_test(false, /* in_should_enable              */
                                          0.0f,  /* in_min_depth_bounds           */
                                          0.0f); /* in_max_depth_bounds           */
@@ -602,6 +642,12 @@ Anvil::Format OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_format_for_vaa
         }
     }
 
+    if (!in_vaa.integer && !in_vaa.normalized && result != Anvil::Format::UNKNOWN &&
+        (device_ptr->get_physical_device_format_properties(result).buffer_capabilities & Anvil::FormatFeatureFlagBits::VERTEX_BUFFER_BIT) == 0) {
+        auto integer_attribute = in_vaa;
+        integer_attribute.integer = true;
+        return get_format_for_vaa(integer_attribute);
+    }
     return result;
 }
 
@@ -636,6 +682,10 @@ std::string OpenGL::VKGFXPipelineManager::GLState::get_key(const OpenGL::GLVAOMa
     std::string key;
     auto append = [&key](const auto& value) { key.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
     append(is_blend_enabled);
+    for (const auto& blend : draw_buffer_blend) {
+        append(blend.enabled); append(blend.rgb); append(blend.alpha);
+        append(blend.src_rgb); append(blend.dst_rgb); append(blend.src_alpha); append(blend.dst_alpha);
+    }
     append(is_color_logic_op_enabled);
     append(is_cull_face_enabled);
     append(is_depth_clamp_enabled);
@@ -696,9 +746,11 @@ std::string OpenGL::VKGFXPipelineManager::GLState::get_key(const OpenGL::GLVAOMa
     append(program_reference_payload.time_marker.time_since_epoch().count());
     const OpenGL::VertexArrayObjectState* vao = nullptr;
     vao_manager->get_vao_state_ptr(vao_reference_payload.id, &vao_reference_payload.time_marker, &vao);
+    size_t constant_index = 0;
     for (const auto& attribute : vao->vertex_attribute_arrays) {
         append(attribute.enabled);
-        if (!attribute.enabled) continue;
+        const auto type = vertex_constant_types.at(constant_index++);
+        if (!attribute.enabled) { append(type); continue; }
         append(attribute.type); append(attribute.size); append(attribute.normalized);
         append(attribute.integer); append(attribute.stride);
     }

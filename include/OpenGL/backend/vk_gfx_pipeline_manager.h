@@ -45,6 +45,7 @@ namespace OpenGL
              * - Viewport
              */
             const bool is_blend_enabled;
+            std::array<DrawBufferBlendState, 8> draw_buffer_blend;
             const bool is_color_logic_op_enabled;
             const bool is_cull_face_enabled;
             const bool is_depth_clamp_enabled;
@@ -71,6 +72,7 @@ namespace OpenGL
 
             const std::array<double, 2> depth_range;
             const std::vector<bool>     user_clip_planes_enabled;
+            std::vector<GetSetArgumentType> vertex_constant_types;
 
             const OpenGL::ClampReadColorMode        clamp_read_color;
             const OpenGL::ProvokingVertexConvention provoking_vertex;
@@ -161,6 +163,7 @@ namespace OpenGL
             const GLState            gl_state;
             Anvil::PipelineID        pipeline_id;
             const Anvil::RenderPass* rp_ptr;
+            mutable Anvil::ShaderModuleUniquePtr vertex_input_module;
         } GFXPipelineProps;
 
         typedef std::unique_ptr<GFXPipelineProps> GFXPipelinePropsUniquePtr;

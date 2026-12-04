@@ -38,6 +38,9 @@ namespace OpenGL
         #endif
 
     private:
+        void fence_sync(std::shared_ptr<SyncObject> sync) override;
+        void blit_framebuffer(const int32_t* source, const int32_t* destination,
+                              BlitMaskBits mask, BlitFilter filter) override;
         /* Private type definitions */
         typedef struct CapabilityData
         {
@@ -240,7 +243,7 @@ namespace OpenGL
         void draw_elements      (const OpenGL::DrawCallMode&      in_mode,
                                  const GLsizei&                   in_count,
                                  const OpenGL::DrawCallIndexType& in_type,
-                                 const void*                      in_indices) final;
+                                 const void*                      in_indices, GLint base_vertex = 0, GLsizei instances = 1) final;
         void draw_range_elements(const OpenGL::DrawCallMode&      in_mode,
                                  const GLuint&                    in_start,
                                  const GLuint&                    in_end,
@@ -256,8 +259,11 @@ namespace OpenGL
                                  const OpenGL::DrawCallIndexType& in_type,
                                  const void* const*               in_indices_ptr,
                                  const GLsizei&                   in_drawcount) final;
+        void multi_draw_elements_base_vertex(DrawCallMode mode, const GLsizei* counts,
+            DrawCallIndexType type, const void* const* indices, GLsizei drawcount, const GLint* vertices) final;
 
         void finish()                              final;
+        void release_frontend_references() final;
         void flush (VKGL::Fence* in_opt_fence_ptr) final;
 
         void clear                   (const OpenGL::ClearBufferBits& in_buffers_to_clear) final;
@@ -452,7 +458,7 @@ namespace OpenGL
                                GLsizei height, PixelFormat format, PixelType type, const void* pixels,
                                bool allocate_only);
         
-        bool update_texture_reference_for_uniform_resources(const OpenGL::SPIRVBlobID& in_spirv_id, OpenGL::GLContextStateBindingReferences* bindings);
+        bool update_texture_reference_for_uniform_resources(const OpenGL::SPIRVBlobID& in_spirv_id, const OpenGL::ContextState* state, OpenGL::GLContextStateBindingReferences* bindings);
 
         VkBool32 on_debug_callback_received(Anvil::DebugMessageSeverityFlags in_severity,
                                             const char*                      in_message_ptr) const;

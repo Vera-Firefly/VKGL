@@ -209,7 +209,7 @@ bool OpenGL::GLShaderManager::get_shader_property(const GLuint&                 
                 }
                 else
                 {
-                    src_data.unsigned_int = 1; /* terminator */
+                    src_data.unsigned_int = 0;
                 }
             }
             else
@@ -227,7 +227,7 @@ bool OpenGL::GLShaderManager::get_shader_property(const GLuint&                 
                 }
                 else
                 {
-                    src_data.unsigned_int = strlen(compilation_log_ptr) + 1; /* terminator */
+                    src_data.unsigned_int = compilation_log_ptr && *compilation_log_ptr ? strlen(compilation_log_ptr) + 1 : 0;
                 }
             }
 

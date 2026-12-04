@@ -342,13 +342,14 @@ bool Anvil::DescriptorSetGroup::bake_descriptor_sets()
     result = pool_ptr->alloc_descriptor_sets(n_sets,
                                                          &allocations.at(0),
                                                          &dses.at       (0) );
-    anvil_assert(result);
+    if (!result) return false;
 
     for (uint32_t n_set = 0;
                   n_set < n_sets;
                 ++n_set, ++ds_iterator)
     {
         anvil_assert(dses[n_set]                             != nullptr);
+        if (!dses[n_set]) return false;
         anvil_assert(ds_iterator->second->descriptor_set_ptr == nullptr);
 
         ds_iterator->second->descriptor_set_ptr = std::move(dses.at(n_set) );
@@ -380,7 +381,7 @@ Anvil::DescriptorSetGroupUniquePtr Anvil::DescriptorSetGroup::create(const Anvil
 
     if (result_ptr != nullptr)
     {
-        result_ptr->bake_descriptor_pool();
+        if (!result_ptr->bake_descriptor_pool()) return nullptr;
 
         if (!result_ptr->bake_descriptor_sets() )
         {

@@ -189,7 +189,7 @@ namespace Anvil
         Anvil::RenderingSurfaceCreateInfoUniquePtr m_create_info_ptr;
 
         mutable uint32_t                                       m_height;
-        std::map<DeviceGroupIndex, PhysicalDeviceCapabilities> m_physical_device_capabilities;
+        mutable std::map<DeviceGroupIndex, PhysicalDeviceCapabilities> m_physical_device_capabilities;
         VkSurfaceKHR                                           m_surface;
         mutable uint32_t                                       m_width;
     };

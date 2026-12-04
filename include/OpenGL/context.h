@@ -18,6 +18,7 @@
 #include "OpenGL/frontend/gl_vao_manager.h"
 #include "OpenGL/frontend/gl_compatibility_manager.h"
 #include "OpenGL/types.h"
+#include "OpenGL/sync_object.h"
 
 namespace OpenGL
 {
@@ -902,6 +903,8 @@ namespace OpenGL
                                    const bool&   in_new_state);
 
         /* Private variables */
+        std::unordered_map<GLsync, std::shared_ptr<SyncObject>> m_sync_objects;
+        uintptr_t m_next_sync_id = 1;
         const OpenGL::IBackendCapabilities* m_backend_caps_ptr;
         OpenGL::IBackendGLCallbacks*        m_backend_gl_callbacks_ptr;
         const OpenGL::IBackend*				m_backend_ptr;

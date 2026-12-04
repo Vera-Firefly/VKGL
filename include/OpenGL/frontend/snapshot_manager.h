@@ -7,6 +7,7 @@
 
 #include "OpenGL/types.h"
 #include <map>
+#include <algorithm>
 
 namespace OpenGL
 {
@@ -33,11 +34,13 @@ namespace OpenGL
         SnapshotManager(const GLuint&             in_object_id,
                         IStateSnapshotAccessors*  in_state_snapshot_accesors_ptr,
                         const OpenGL::TimeMarker& in_start_time_marker,
-                        std::function<void()>     in_on_all_references_deleted_func)
+                        std::function<void()>     in_on_all_references_deleted_func,
+                        bool in_defer_nonproxy = false)
             :m_last_modified_time            (in_start_time_marker),
              m_object_id                     (in_object_id),
              m_on_all_references_deleted_func(in_on_all_references_deleted_func),
-             m_state_snapshot_accesors_ptr   (in_state_snapshot_accesors_ptr)
+             m_state_snapshot_accesors_ptr   (in_state_snapshot_accesors_ptr),
+             m_defer_nonproxy                (in_defer_nonproxy)
         {
             StateSnapshotUniquePtr new_snapshot_ptr(new StateSnapshot(),
                                                     std::default_delete<StateSnapshot>() );
@@ -48,9 +51,10 @@ namespace OpenGL
             new_snapshot_ptr->internal_data_proxy_ptr = m_state_snapshot_accesors_ptr->create_internal_data_object();
             vkgl_assert(new_snapshot_ptr->internal_data_proxy_ptr != nullptr);
 
-            new_snapshot_ptr->internal_data_nonproxy_ptr = m_state_snapshot_accesors_ptr->clone_internal_data_object(new_snapshot_ptr->internal_data_proxy_ptr.get(),
+            if (!m_defer_nonproxy)
+                new_snapshot_ptr->internal_data_nonproxy_ptr = m_state_snapshot_accesors_ptr->clone_internal_data_object(new_snapshot_ptr->internal_data_proxy_ptr.get(),
                                                                                                                      true /* in_convert_from_proxy_to_nonproxy */);
-            vkgl_assert(new_snapshot_ptr->internal_data_nonproxy_ptr != nullptr);
+            vkgl_assert(m_defer_nonproxy || new_snapshot_ptr->internal_data_nonproxy_ptr != nullptr);
 
             /* Create a scratch version of the base snapshot. The scratch clone will be used for potential update
              * operations requested by inheriting buffers. Please see get_internal_object_props_ptr() (non-const version)
@@ -66,20 +70,35 @@ namespace OpenGL
             
         }
 
+        ObjectReferenceUniquePtrType capture_resolved_reference()
+        {
+            OpenGL::TimeMarker timestamp;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                timestamp = std::max(std::chrono::high_resolution_clock::now(),
+                    m_last_modified_time + OpenGL::TimeMarker::duration(1));
+                auto snapshot = std::make_unique<StateSnapshot>();
+                snapshot->internal_data_nonproxy_ptr = m_state_snapshot_accesors_ptr->clone_internal_data_object(
+                    m_scratch_snapshot_ptr.get(), true);
+                auto previous = m_snapshots.find(m_last_modified_time);
+                if (previous != m_snapshots.end() && previous->second->reference_count == 0)
+                    m_snapshots.erase(previous);
+                m_snapshots.emplace(timestamp, std::move(snapshot));
+                m_last_modified_time = timestamp;
+            }
+            return acquire_reference(PayloadType{timestamp});
+        }
+
         ObjectReferenceUniquePtrType acquire_reference(const PayloadType& in_payload)
         {
+            if (m_defer_nonproxy && in_payload.time_marker != OpenGL::LATEST_SNAPSHOT_AVAILABLE)
+                get_readonly_snapshot(in_payload.time_marker, false);
             ObjectReferenceUniquePtrType result_ptr(nullptr,
                                                     std::default_delete<ObjectReferenceType>() );
 
-            auto on_reference_created_func   = std::bind(&OpenGL::SnapshotManager<ObjectReferenceType, ObjectReferenceUniquePtrType, PayloadType>::on_reference_created,
-                                                         this,
-                                                         std::placeholders::_1);
-            auto on_reference_destroyed_func = std::bind(&OpenGL::SnapshotManager<ObjectReferenceType, ObjectReferenceUniquePtrType, PayloadType>::on_reference_destroyed,
-                                                         this,
-                                                         std::placeholders::_1);
-            auto acquire_reference_func      = std::bind(&OpenGL::SnapshotManager<ObjectReferenceType, ObjectReferenceUniquePtrType, PayloadType>::acquire_reference,
-                                                         this,
-                                                         in_payload);
+            auto on_reference_created_func = [this](ObjectReferenceType* reference) { on_reference_created(reference); };
+            auto on_reference_destroyed_func = [this](ObjectReferenceType* reference) { on_reference_destroyed(reference); };
+            auto acquire_reference_func = [this](PayloadType payload) { return acquire_reference(payload); };
 
             result_ptr.reset(
                 new ObjectReferenceType(in_payload,
@@ -107,12 +126,7 @@ namespace OpenGL
         uint32_t get_n_references(const bool& in_include_tot_snapshot_references) const
         {
             auto     lock   = std::unique_lock<std::mutex>(m_mutex);
-            uint32_t result = 0;
-
-            for (const auto& current_snapshot : m_snapshots)
-            {
-                result += current_snapshot.second->reference_count;
-            }
+            uint32_t result = m_snapshot_reference_count;
 
             if (in_include_tot_snapshot_references)
             {
@@ -130,6 +144,9 @@ namespace OpenGL
         const void* get_readonly_snapshot(const OpenGL::TimeMarker& in_time_marker,
                                          const bool&                in_proxy_references_permitted) const
         {
+            // Deferred state is consumed on the context thread before a draw captures it.
+            if (m_defer_nonproxy && in_time_marker == OpenGL::LATEST_SNAPSHOT_AVAILABLE)
+                return m_scratch_snapshot_ptr.get();
             auto        lock              = std::unique_lock<std::mutex>(m_mutex);
             const void* result_ptr        = nullptr;
             const auto  time_marker       = (in_time_marker == OpenGL::LATEST_SNAPSHOT_AVAILABLE) ? m_last_modified_time
@@ -139,8 +156,12 @@ namespace OpenGL
             vkgl_assert(snapshot_iterator != m_snapshots.end() );
             if (snapshot_iterator != m_snapshots.end() )
             {
-                result_ptr = (in_proxy_references_permitted) ? snapshot_iterator->second->internal_data_proxy_ptr.get   ()
-                                                             : snapshot_iterator->second->internal_data_nonproxy_ptr.get();
+                if (!in_proxy_references_permitted && !snapshot_iterator->second->internal_data_nonproxy_ptr)
+                    snapshot_iterator->second->internal_data_nonproxy_ptr = m_state_snapshot_accesors_ptr->clone_internal_data_object(
+                        snapshot_iterator->second->internal_data_proxy_ptr.get(), true);
+                result_ptr = (in_proxy_references_permitted && snapshot_iterator->second->internal_data_proxy_ptr)
+                    ? snapshot_iterator->second->internal_data_proxy_ptr.get()
+                    : snapshot_iterator->second->internal_data_nonproxy_ptr.get();
             }
 
             return result_ptr;
@@ -157,7 +178,7 @@ namespace OpenGL
             const auto old_last_modified_time = m_last_modified_time;
 
             /* Update the "last modified time" timestamp */
-            m_last_modified_time = std::chrono::high_resolution_clock::now();
+            m_last_modified_time = std::max(std::chrono::high_resolution_clock::now(), old_last_modified_time + OpenGL::TimeMarker::duration(1));
 
             /* SLOW PATH: Insert a new ToT snapshot, set it to the scratch state we passed in the preceding
              *            get_internal_object_props_ptr() call time.
@@ -173,7 +194,8 @@ namespace OpenGL
             {
                 auto old_snapshot_iterator = m_snapshots.find(old_last_modified_time);
 
-                if (old_snapshot_iterator->second->reference_count == 0)
+                if (old_snapshot_iterator->second->reference_count == 0 &&
+                    old_snapshot_iterator->second->internal_data_proxy_ptr)
                 {
                     /* FAST PATH */
                     {
@@ -181,7 +203,9 @@ namespace OpenGL
                         m_state_snapshot_accesors_ptr->copy_internal_data_object(m_scratch_snapshot_ptr.get                                (),
                                                                                  old_snapshot_iterator->second->internal_data_proxy_ptr.get() );
 
-                        old_snapshot_iterator->second->internal_data_nonproxy_ptr = m_state_snapshot_accesors_ptr->clone_internal_data_object(old_snapshot_iterator->second->internal_data_proxy_ptr.get(),
+                        old_snapshot_iterator->second->internal_data_nonproxy_ptr.reset();
+                        if (!m_defer_nonproxy)
+                            old_snapshot_iterator->second->internal_data_nonproxy_ptr = m_state_snapshot_accesors_ptr->clone_internal_data_object(old_snapshot_iterator->second->internal_data_proxy_ptr.get(),
                                                                                                                                               true /* in_convert_from_proxy_to_nonproxy */);
 
                         /* Move snapshot descriptor under the new timestamp */
@@ -205,7 +229,8 @@ namespace OpenGL
                     old_scratch_snapshot_ptr                  = m_scratch_snapshot_ptr.get();
                     new_snapshot_ptr->internal_data_proxy_ptr = std::move(m_scratch_snapshot_ptr);
 
-                    new_snapshot_ptr->internal_data_nonproxy_ptr = m_state_snapshot_accesors_ptr->clone_internal_data_object(new_snapshot_ptr->internal_data_proxy_ptr.get(),
+                    if (!m_defer_nonproxy)
+                        new_snapshot_ptr->internal_data_nonproxy_ptr = m_state_snapshot_accesors_ptr->clone_internal_data_object(new_snapshot_ptr->internal_data_proxy_ptr.get(),
                                                                                                                              true /* in_convert_from_proxy_to_nonproxy */);
 
                     m_snapshots[m_last_modified_time] = std::move(new_snapshot_ptr);
@@ -229,12 +254,12 @@ namespace OpenGL
 
     private:
         /* Private type definitions */
-        typedef struct
+        struct StateSnapshot
         {
             std::unique_ptr<void, std::function<void(void*)> > internal_data_nonproxy_ptr; /* all object references forbidden to have ALWAYS_LATEST timestamps                */
             std::unique_ptr<void, std::function<void(void*)> > internal_data_proxy_ptr;    /* any object reference embedded within is allowed to have ALWAYS_LATEST timestamp */
             uint32_t reference_count = 0;
-        } StateSnapshot;
+        };
         typedef std::unique_ptr<StateSnapshot> StateSnapshotUniquePtr;
 
         /* ISnapshotManagerReference */
@@ -251,6 +276,7 @@ namespace OpenGL
                 if (snapshot_iterator != m_snapshots.end() )
                 {
                     ++snapshot_iterator->second->reference_count;
+                    ++m_snapshot_reference_count;
                 }
             }
             else
@@ -262,6 +288,7 @@ namespace OpenGL
         void on_reference_destroyed(const ObjectReferenceType* in_reference_ptr) final
         {
             const auto object_time_marker = in_reference_ptr->get_payload().time_marker;
+            StateSnapshotUniquePtr retired_snapshot;
 
             {
                 auto lock = std::unique_lock<std::mutex>(m_mutex);
@@ -279,6 +306,7 @@ namespace OpenGL
                             if (snapshot_iterator->second->reference_count > 0)
                             {
                                 --snapshot_iterator->second->reference_count;
+                                --m_snapshot_reference_count;
 
                                 if (snapshot_iterator->second->reference_count == 0)
                                 {
@@ -287,6 +315,7 @@ namespace OpenGL
                                      */
                                     if (snapshot_iterator->first < m_last_modified_time)
                                     {
+                                        retired_snapshot = std::move(snapshot_iterator->second);
                                         m_snapshots.erase(snapshot_iterator);
                                     }
                                 }
@@ -301,8 +330,8 @@ namespace OpenGL
                 }
             }
 
-            if (get_n_references(true /* in_include_tot_snapshot_references */) == 0       &&
-                m_on_all_references_deleted_func                                != nullptr)
+            retired_snapshot.reset();
+            if (m_on_all_references_deleted_func != nullptr && get_n_references(true) == 0)
             {
                 m_on_all_references_deleted_func();
             }
@@ -315,9 +344,11 @@ namespace OpenGL
         std::unique_ptr<void, std::function<void(void*)> >   m_scratch_snapshot_ptr;
         std::map<OpenGL::TimeMarker, StateSnapshotUniquePtr> m_snapshots;
         uint32_t m_tot_snapshot_reference_count = 0;
+        uint32_t m_snapshot_reference_count = 0;
 
         std::function<void()>    m_on_all_references_deleted_func;
         IStateSnapshotAccessors* m_state_snapshot_accesors_ptr;
+        bool m_defer_nonproxy;
     };
 };
 

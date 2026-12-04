@@ -332,7 +332,8 @@ void OpenGL::VKNodes::Clear::init_info()
             }
         }
 
-        if (m_buffers_to_clear & OpenGL::ClearBufferBit::CLEAR_BUFFER_BIT_DEPTH)
+        if ((m_buffers_to_clear & OpenGL::ClearBufferBit::CLEAR_BUFFER_BIT_DEPTH) &&
+            fb_state_ptr->depth_attachment.type != OpenGL::FramebufferAttachmentObjectType::None)
         {
         	subresource_range.aspect_mask      = Anvil::ImageAspectFlagBits::DEPTH_BIT;
         	
@@ -386,7 +387,8 @@ void OpenGL::VKNodes::Clear::init_info()
         	}
         }
     
-        if (m_buffers_to_clear & OpenGL::ClearBufferBit::CLEAR_BUFFER_BIT_STENCIL)
+        if ((m_buffers_to_clear & OpenGL::ClearBufferBit::CLEAR_BUFFER_BIT_STENCIL) &&
+            fb_state_ptr->stencil_attachment.type != OpenGL::FramebufferAttachmentObjectType::None)
         {
         	subresource_range.aspect_mask      = Anvil::ImageAspectFlagBits::STENCIL_BIT;
         	

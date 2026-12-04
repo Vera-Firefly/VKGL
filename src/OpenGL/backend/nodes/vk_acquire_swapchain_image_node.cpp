@@ -78,7 +78,8 @@ void OpenGL::VKNodes::AcquireSwapchainImage::do_cpu_prepass(IVKFrameGraphNodeCal
     frame_acquire_result = swapchain_ptr->acquire_image(frame_acquire_sem_ptr.get(),
                                                        &swapchain_frame_index);
 
-    if (frame_acquire_result != Anvil::SwapchainOperationErrorCode::SUCCESS)
+    if (frame_acquire_result != Anvil::SwapchainOperationErrorCode::SUCCESS &&
+        frame_acquire_result != Anvil::SwapchainOperationErrorCode::SUBOPTIMAL)
     {
         swapchain_manager_ptr->recreate_swapchain(false /* in_defer_till_acquisition */ );
 
@@ -91,8 +92,12 @@ void OpenGL::VKNodes::AcquireSwapchainImage::do_cpu_prepass(IVKFrameGraphNodeCal
         frame_acquire_result = swapchain_ptr->acquire_image(frame_acquire_sem_ptr.get(),
                                                            &swapchain_frame_index);
 
-        vkgl_assert(frame_acquire_result == Anvil::SwapchainOperationErrorCode::SUCCESS);
+        vkgl_assert(frame_acquire_result == Anvil::SwapchainOperationErrorCode::SUCCESS ||
+                    frame_acquire_result == Anvil::SwapchainOperationErrorCode::SUBOPTIMAL);
     }
+
+    if (frame_acquire_result == Anvil::SwapchainOperationErrorCode::SUBOPTIMAL)
+        swapchain_manager_ptr->recreate_swapchain(true);
 
     vkgl_assert(swapchain_frame_index != UINT32_MAX);
 

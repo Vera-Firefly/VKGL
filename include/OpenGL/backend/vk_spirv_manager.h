@@ -31,6 +31,7 @@ namespace OpenGL
                                               const OpenGL::IContextObjectManagers* in_frontend_ptr);
 
         ~VKSPIRVManager();
+        void release_frontend_references();
 
         bool get_program_link_status                (const SPIRVBlobID&        in_spirv_blob_id,
                                                      bool*                     out_status_ptr,
@@ -119,6 +120,8 @@ namespace OpenGL
                        const OpenGL::IContextObjectManagers* in_frontend_ptr);
 
         void compile_shader(ShaderData*  in_shader_data_ptr);
+        void compile_shader(ShaderData* in_shader_data_ptr, bool require_intermediate);
+        std::string shader_cache_key(const char* category) const;
         void link_program  (ProgramData* in_program_data_ptr);
 
         void patch_glsl_code            (const ShaderData* in_shader_data_ptr,

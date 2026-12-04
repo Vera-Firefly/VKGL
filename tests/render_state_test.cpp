@@ -3,6 +3,7 @@
 #include "OpenGL/uniform_data.h"
 #include "OpenGL/submission_batch.h"
 #include "OpenGL/draw_pass_batch.h"
+#include "OpenGL/vertex_input_conversion.h"
 #include <cassert>
 #include <cstdio>
 #include <limits>
@@ -17,6 +18,70 @@ static float read_float(const std::vector<uint8_t>& bytes, size_t offset)
 
 int main(int argc, char** argv)
 {
+    {
+        const std::vector<uint32_t> shader = {
+            0x07230203, 0x10000, 0, 14, 0,
+            (4u << 16) | 71, 5, 30, 11,
+            (3u << 16) | 22, 1, 32,
+            (4u << 16) | 23, 2, 1, 4,
+            (4u << 16) | 32, 3, 1, 2,
+            (4u << 16) | 59, 3, 5, 1,
+            (4u << 16) | 21, 6, 32, 1,
+            (4u << 16) | 32, 7, 1, 1,
+            (5u << 16) | 54, 1, 8, 0, 9,
+            (5u << 16) | 65, 7, 10, 5, 11,
+            (4u << 16) | 61, 1, 12, 10,
+            (4u << 16) | 61, 2, 13, 5,
+            (1u << 16) | 56
+        };
+        assert(OpenGL::VertexInputConversion::rewrite(shader, {}) == shader);
+        assert(OpenGL::VertexInputConversion::rewrite(shader, {{3, true}}) == shader);
+        for (bool signed_input : {false, true}) {
+            const auto converted = OpenGL::VertexInputConversion::rewrite(shader, {{11, signed_input}});
+            size_t conversions = 0, integers = 0;
+            bool type_seen = false;
+            for (size_t at = 5; at < converted.size(); at += converted[at] >> 16) {
+                const auto op = converted[at] & 65535;
+                if (op == 21 && converted[at + 3] == uint32_t(signed_input)) { ++integers; type_seen = true; }
+                if (op == 59 && converted[at + 2] == 5) assert(type_seen);
+                if (op == (signed_input ? 111u : 112u)) {
+                    ++conversions;
+                    assert(converted[at + 2] == 12 || converted[at + 2] == 13);
+                }
+            }
+            assert(integers == 1 && conversions == 2);
+        }
+        auto truncated = shader; truncated[5] = 0;
+        assert(OpenGL::VertexInputConversion::rewrite(truncated, {{11, true}}) == truncated);
+    }
+    {
+        std::string legacy = "#version 120\n#define FETCH(sample) sample\nfloat sample = 1.; float subsample = sample; // sample\n/* sample */\n#line 1 \"sample\"\n";
+        OpenGL::ShaderSource::rename_legacy_identifiers(legacy);
+        assert(legacy.find("FETCH(vkgl_legacy_sample) vkgl_legacy_sample") != std::string::npos);
+        assert(legacy.find("float subsample = vkgl_legacy_sample;") != std::string::npos);
+        assert(legacy.find("// sample\n/* sample */\n#line 1 \"sample\"") != std::string::npos);
+        std::string trinary = "#version 330 core\nfloat max3(float a,float b,float c){return max(a,max(b,c));} float x=max3(1.,2.,3.); // max3\n";
+        OpenGL::ShaderSource::rename_legacy_identifiers(trinary);
+        assert(trinary.find("float vkgl_legacy_max3(") != std::string::npos);
+        assert(trinary.find("x=vkgl_legacy_max3(") != std::string::npos);
+        assert(trinary.find("// max3") != std::string::npos);
+        std::string sampler = "#version 330\nvec4 fetch(sampler2D sampler, vec2 uv) { return texture(sampler, uv); } // sampler\n";
+        OpenGL::ShaderSource::rename_legacy_identifiers(sampler);
+        assert(sampler.find("sampler2D vkgl_legacy_sampler") != std::string::npos);
+        assert(sampler.find("texture(vkgl_legacy_sampler, uv)") != std::string::npos);
+        assert(sampler.find("// sampler") != std::string::npos);
+        assert(!OpenGL::ShaderSource::uses_identifier("// gl_FragData[0]\n/* gl_FragData */\nlayout(location=0) out vec3 bloomData;", "gl_FragData"));
+        assert(!OpenGL::ShaderSource::uses_identifier("#line 1 \"gl_FragData\"\nvec4 gl_FragDataCopy;", "gl_FragData"));
+        assert(OpenGL::ShaderSource::uses_identifier("void main(){ gl_FragData[0]=vec4(1); }", "gl_FragData"));
+        std::string modern = "#version 450 core\nsample in vec4 color;";
+        const auto unchanged = modern;
+        OpenGL::ShaderSource::rename_legacy_identifiers(modern);
+        assert(modern == unchanged);
+        std::string upgraded = "#version 410 core\nfloat sample = 1.; float x = sample; sample /* interpolation */ in vec4 color;";
+        OpenGL::ShaderSource::rename_legacy_identifiers(upgraded);
+        assert(upgraded.find("float vkgl_legacy_sample = 1.; float x = vkgl_legacy_sample;") != std::string::npos);
+        assert(upgraded.find("sample /* interpolation */ in vec4 color;") != std::string::npos);
+    }
     {
         using namespace OpenGL::DrawPassBatch;
         int color, sampled, replacement;

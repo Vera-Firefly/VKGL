@@ -230,6 +230,11 @@ void OpenGL::VKFrameGraph::add_node(OpenGL::VKFrameGraphNodeUniquePtr in_node_pt
     
     std::lock_guard<std::mutex> lock(m_general_mutex);
 
+    if (!m_node_ptrs.empty() && in_node_ptr->get_type() == FrameGraphNodeType::Image_Upload &&
+        m_node_ptrs.back()->get_type() == FrameGraphNodeType::Image_Upload &&
+        static_cast<VKNodes::ImageUpload*>(m_node_ptrs.back().get())->append(
+            *static_cast<VKNodes::ImageUpload*>(in_node_ptr.get()))) return;
+
     m_node_ptrs.push_back(
         std::move(in_node_ptr)
     );
@@ -2246,17 +2251,41 @@ end:
     node_ptrs.clear             ();
 }
 
+void OpenGL::VKFrameGraph::retire_present(VKGL::Fence* target)
+{
+    auto found = std::find_if(m_active_submissions.begin(), m_active_submissions.end(),
+        [target](const ActiveSubmission& submission) { return submission.fence2_ptr == target; });
+    if (found == m_active_submissions.end()) return;
+    const auto count = size_t(found - m_active_submissions.begin()) + 1;
+    for (size_t i = 0; i < count; ++i) {
+        auto& submission = m_active_submissions.front();
+        wait_for_graph_fence(m_backend_ptr->get_device_ptr()->get_device_vk(), submission.fence_ptr->get_fence_ptr());
+        auto signal = submission.fence2_ptr;
+        m_active_submissions.erase(m_active_submissions.begin());
+        if (signal) signal->signal();
+    }
+}
+
 Anvil::DescriptorSetGroupUniquePtr OpenGL::VKFrameGraph::allocate_descriptor_set_group(const Anvil::DescriptorSetGroup* in_template)
 {
     auto& chunk = m_descriptor_pool_chunks[in_template];
     if (!chunk.remaining) {
-        chunk.pool = in_template->create_pool(128);
+        chunk.pool = in_template->create_pool(chunk.capacity);
         if (!chunk.pool) return nullptr;
         ++m_profile_pool_count;
-        chunk.remaining = 128;
+        chunk.remaining = chunk.capacity;
     }
     --chunk.remaining;
-    return Anvil::DescriptorSetGroup::create(in_template, chunk.pool);
+    auto result = Anvil::DescriptorSetGroup::create(in_template, chunk.pool);
+    if (result) return result;
+    chunk.capacity = std::max(1u, chunk.capacity / 2);
+    chunk.pool = in_template->create_pool(chunk.capacity);
+    chunk.remaining = 0;
+    if (!chunk.pool) return nullptr;
+    ++m_profile_pool_count;
+    result = Anvil::DescriptorSetGroup::create(in_template, chunk.pool);
+    if (result) chunk.remaining = chunk.capacity - 1;
+    return result;
 }
 
 bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNodeUniquePtr>& in_node_ptrs)
@@ -2298,6 +2327,14 @@ bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNod
         const OpenGL::ContextState* state = nullptr;
         const OpenGL::GLContextStateBindingReferences* bindings = nullptr;
         node->get_gl_context_state(&state, &bindings);
+        if (state->vertex_constants && !state->vertex_constants->buffer && seen.insert(state->vertex_constants.get()).second) {
+            auto snapshot = state->vertex_constants;
+            const size_t offset = (uniform_bytes.size() + alignment - 1) / alignment * alignment;
+            snapshot->offset = offset;
+            uniform_bytes.resize(offset + snapshot->bytes.size());
+            memcpy(uniform_bytes.data() + offset, snapshot->bytes.data(), snapshot->bytes.size());
+            pending.push_back(snapshot);
+        }
         for (const auto& resource : bindings->uniform_snapshots)
             for (const auto& snapshot : resource) {
                 if (!snapshot || snapshot->buffer || !seen.insert(snapshot.get()).second) continue;
@@ -2311,7 +2348,7 @@ bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNod
     if (!pending.empty()) {
         auto info = Anvil::BufferCreateInfo::create_alloc(m_backend_ptr->get_device_ptr(), uniform_bytes.size(),
             Anvil::QueueFamilyFlagBits::GRAPHICS_BIT, Anvil::SharingMode::EXCLUSIVE,
-            Anvil::BufferCreateFlagBits::NONE, Anvil::BufferUsageFlagBits::UNIFORM_BUFFER_BIT,
+            Anvil::BufferCreateFlagBits::NONE, Anvil::BufferUsageFlagBits::UNIFORM_BUFFER_BIT | Anvil::BufferUsageFlagBits::VERTEX_BUFFER_BIT,
             Anvil::MemoryFeatureFlagBits::HOST_COHERENT_BIT | Anvil::MemoryFeatureFlagBits::MAPPABLE_BIT);
         auto buffer = std::shared_ptr<Anvil::Buffer>(Anvil::Buffer::create(std::move(info)).release());
         if (!buffer || !buffer->write(0, uniform_bytes.size(), uniform_bytes.data())) return false;
@@ -2771,6 +2808,20 @@ void OpenGL::VKFrameGraph::process_buffer_node_input(std::vector<Anvil::BufferBa
 
     auto& current_buffer_props = m_buffer_data.at(buffer_ptr);
 
+    const auto read_access = Anvil::AccessFlagBits::INDEX_READ_BIT |
+        Anvil::AccessFlagBits::VERTEX_ATTRIBUTE_READ_BIT | Anvil::AccessFlagBits::UNIFORM_READ_BIT |
+        Anvil::AccessFlagBits::TRANSFER_READ_BIT;
+    if (current_buffer_props.owning_queue_family_index == in_opt_queue_ptr->get_queue_family_index() &&
+        current_buffer_props.access != Anvil::AccessFlagBits::NONE &&
+        (current_buffer_props.access & ~read_access) == Anvil::AccessFlagBits::NONE &&
+        (in_access_mask & ~read_access) == Anvil::AccessFlagBits::NONE &&
+        current_buffer_props.access == in_input_ptr->buffer_props.access &&
+        (current_buffer_props.stages & in_input_ptr->buffer_props.pipeline_stages) == in_input_ptr->buffer_props.pipeline_stages)
+    {
+        current_buffer_props.access |= in_input_ptr->buffer_props.access;
+        return;
+    }
+
     {
         const auto dst_queue_family_index = in_opt_queue_ptr->get_queue_family_index();
         const auto src_queue_family_index = (current_buffer_props.owning_queue_family_index == UINT32_MAX) ? dst_queue_family_index
@@ -2834,6 +2885,9 @@ void OpenGL::VKFrameGraph::process_image_node_input(std::vector<Anvil::ImageBarr
      */
     std::lock_guard<std::mutex> image_lock(m_general_mutex);
     auto image_ptr = in_input_ptr->image_reference_ptr->get_payload().image_ptr;
+
+    if (in_input_ptr->image_props.aspects_touched == Anvil::ImageAspectFlagBits::NONE)
+        return;
 
     if (m_image_data.find(image_ptr) == m_image_data.end() )
     {

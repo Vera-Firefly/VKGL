@@ -42,6 +42,7 @@ namespace OpenGL
        const OpenGL::GLFramebufferReference* get_bound_framebuffer_object (const OpenGL::FramebufferTarget& in_target) const;
        const OpenGL::GLRenderbufferReference* get_bound_renderbuffer_object() const;
        const OpenGL::GLVAOReference*          get_bound_vertex_array_object() const;
+       void set_vertex_constant(uint32_t index, GetSetArgumentType type, const void* value);
 
        void set_error						(const OpenGL::ErrorCode&				in_error_code);
        void set_bound_buffer_object      (const OpenGL::BufferTarget&              in_target,
@@ -63,6 +64,9 @@ namespace OpenGL
                                          const float&                        in_blue,
                                          const float&                        in_alpha);
        void set_blend_equation          (const OpenGL::BlendEquation&        in_blend_equation);
+       void set_blend_equations(BlendEquation rgb, BlendEquation alpha, uint32_t index = UINT32_MAX);
+       void set_blend_factors(BlendFunction src_rgb, BlendFunction dst_rgb, BlendFunction src_alpha, BlendFunction dst_alpha, uint32_t index = UINT32_MAX);
+       void set_blend_enabled(uint32_t index, bool enabled);
        void set_blend_functions         (const OpenGL::BlendFunction&        in_src_rgba_function,
                                          const OpenGL::BlendFunction&        in_dst_rgba_function);
        void set_blend_functions_separate(const OpenGL::BlendFunction&        in_src_rgb_function,

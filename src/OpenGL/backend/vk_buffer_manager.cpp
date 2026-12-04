@@ -82,8 +82,10 @@ OpenGL::VKBufferReferenceUniquePtr OpenGL::VKBufferManager::acquire_object(const
                 new BufferProps(std::move(new_buffer_ptr) )
             );
             vkgl_assert(buffer_data_ptr->buffer_map[in_buffer_time_marker] != nullptr);
-
+            auto previous = buffer_data_ptr->buffer_map.find(buffer_data_ptr->tot_buffer_time_marker);
             buffer_data_ptr->tot_buffer_time_marker = in_buffer_time_marker;
+            if (previous != buffer_data_ptr->buffer_map.end() && previous->first != in_buffer_time_marker && !previous->second->reference_count)
+                buffer_data_ptr->buffer_map.erase(previous);
         }
     }
 
@@ -268,14 +270,7 @@ uint32_t OpenGL::VKBufferManager::get_n_references(const BufferData* in_buffer_d
     FUN_ENTRY(DEBUG_DEPTH);
     
     /* NOTE: This function assumes m_mutex is locked! */
-    uint32_t result = 0;
-
-    for (const auto& current_buffer_props : in_buffer_data_ptr->buffer_map)
-    {
-        result += static_cast<uint32_t>(current_buffer_props.second->reference_ptrs.size() );
-    }
-
-    return result;
+    return in_buffer_data_ptr->reference_count;
 }
 
 OpenGL::TimeMarker OpenGL::VKBufferManager::get_tot_buffer_time_marker(const GLuint&             in_id,
@@ -302,7 +297,8 @@ void OpenGL::VKBufferManager::on_reference_created(BufferData*                in
 
     if (buffer_iterator != in_buffer_data_ptr->buffer_map.end() )
     {
-        buffer_iterator->second->reference_ptrs.push_back(in_reference_ptr);
+        ++buffer_iterator->second->reference_count;
+        ++in_buffer_data_ptr->reference_count;
     }
 }
 
@@ -314,26 +310,16 @@ void OpenGL::VKBufferManager::on_reference_destroyed(BufferData*                
     std::lock_guard<std::mutex> lock           (m_mutex);
     auto                        buffer_iterator(in_buffer_data_ptr->buffer_map.find(in_reference_ptr->get_payload().backend_buffer_creation_time_marker) );
 
-    if (buffer_iterator != in_buffer_data_ptr->buffer_map.end() )
-    {
-        auto ref_iterator = std::find(buffer_iterator->second->reference_ptrs.begin(),
-                                      buffer_iterator->second->reference_ptrs.end(),
-                                      in_reference_ptr);
-
-        if (ref_iterator != buffer_iterator->second->reference_ptrs.end() )
-        {
-            buffer_iterator->second->reference_ptrs.erase(ref_iterator);
-        }
+    if (buffer_iterator != in_buffer_data_ptr->buffer_map.end()) {
+        vkgl_assert(buffer_iterator->second->reference_count > 0);
+        --buffer_iterator->second->reference_count;
+        --in_buffer_data_ptr->reference_count;
+        if (!buffer_iterator->second->reference_count &&
+            buffer_iterator->first != in_buffer_data_ptr->tot_buffer_time_marker)
+            in_buffer_data_ptr->buffer_map.erase(buffer_iterator);
     }
 
-    for (auto it = in_buffer_data_ptr->buffer_map.begin();
-         it != in_buffer_data_ptr->buffer_map.end() && std::next(it) != in_buffer_data_ptr->buffer_map.end();) {
-        if (it->second->reference_ptrs.empty()) it = in_buffer_data_ptr->buffer_map.erase(it);
-        else ++it;
-    }
-
-    if (get_n_references(in_buffer_data_ptr)   == 0 &&
-        in_buffer_data_ptr->has_been_destroyed)
+    if (in_buffer_data_ptr->has_been_destroyed && !in_buffer_data_ptr->reference_count)
     {
         /* This buffer can be safely released. */
         const auto key             = BufferMapKey  (in_reference_ptr->get_payload().id,

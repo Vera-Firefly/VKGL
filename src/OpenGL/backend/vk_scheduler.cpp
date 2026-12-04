@@ -11,9 +11,18 @@
 #include "OpenGL/backend/nodes/vk_draw_node.h"
 #include "OpenGL/backend/nodes/vk_present_swapchain_image_node.h"
 #include "OpenGL/backend/nodes/vk_image_upload_node.h"
+#include "OpenGL/backend/nodes/vk_blit_node.h"
+#include "OpenGL/backend/nodes/vk_mipmap_node.h"
+#include "OpenGL/backend/nodes/vk_buffer_copy_node.h"
+#include "OpenGL/backend/nodes/vk_read_pixels_node.h"
 #include "OpenGL/frontend/gl_buffer_manager.h"
 #include "Common/fence.h"
 #include "Common/logger.h"
+#include "OpenGL/sync_object.h"
+#include "Anvil/include/misc/fence_create_info.h"
+#include "Anvil/include/wrappers/fence.h"
+#include "Anvil/include/wrappers/device.h"
+#include "Anvil/include/wrappers/queue.h"
 
 #define N_MAX_SCHEDULED_COMMANDS_LOG_2 (16)
 #define WAIT_PERIOD_MS                 (1000)
@@ -44,6 +53,9 @@ OpenGL::VKScheduler::~VKScheduler()
 
     /* Only after the thread dies, can we release the ring buffer instance. */
     m_command_ring_buffer_ptr.reset();
+    for (const auto& fence : m_sync_fences)
+        Anvil::Vulkan::vkWaitForFences(m_backend_ptr->get_device_ptr()->get_device_vk(), 1, fence->get_fence_ptr(), VK_TRUE, UINT64_MAX);
+    m_sync_fences.clear();
 }
 
 OpenGL::VKSchedulerUniquePtr OpenGL::VKScheduler::create(const IContextObjectManagers* in_frontend_ptr,
@@ -249,9 +261,47 @@ void OpenGL::VKScheduler::process_clear_command(OpenGL::ClearCommand* in_command
 void OpenGL::VKScheduler::process_command(OpenGL::CommandBaseUniquePtr in_command_ptr)
 {
     FUN_ENTRY(DEBUG_DEPTH);
+    m_sync_fences.erase(std::remove_if(m_sync_fences.begin(), m_sync_fences.end(),
+        [](const std::shared_ptr<Anvil::Fence>& fence) { return fence->is_set(); }), m_sync_fences.end());
     
     switch (in_command_ptr->type)
     {
+        case CommandType::RETIRE_PRESENT: {
+            auto command = static_cast<RetirePresentCommand*>(in_command_ptr.get());
+            m_backend_ptr->get_frame_graph_ptr()->retire_present(command->target);
+            command->completion->signal();
+            break;
+        }
+        case OpenGL::CommandType::BLIT_FRAMEBUFFER: {
+            auto command = std::unique_ptr<BlitFramebufferCommand>(static_cast<BlitFramebufferCommand*>(in_command_ptr.release()));
+            m_backend_ptr->get_frame_graph_ptr()->add_node(VKFrameGraphNodeUniquePtr(
+                new VKNodes::Blit(m_frontend_ptr, m_backend_ptr, std::move(command)), std::default_delete<IVKFrameGraphNode>()));
+            break;
+        }
+        case OpenGL::CommandType::FENCE_SYNC: {
+            auto sync = static_cast<FenceSyncCommand*>(in_command_ptr.get())->sync;
+            m_backend_ptr->get_frame_graph_ptr()->execute(false, nullptr);
+            auto device = m_backend_ptr->get_device_ptr();
+            auto fence = std::shared_ptr<Anvil::Fence>(Anvil::Fence::create(
+                Anvil::FenceCreateInfo::create(device, false)).release());
+            if (!fence || !device->get_universal_queue(0)->submit(Anvil::SubmitInfo::create(
+                0u, nullptr, 0, nullptr, 0, nullptr, nullptr, false, fence.get()))) {
+                sync->fail();
+                break;
+            }
+            auto poll = [device, fence] {
+                auto result = Anvil::Vulkan::vkGetFenceStatus(device->get_device_vk(), fence->get_fence());
+                return result == VK_SUCCESS ? SyncObject::Result::Signaled :
+                    result == VK_NOT_READY ? SyncObject::Result::Timeout : SyncObject::Result::Failed;
+            };
+            m_sync_fences.push_back(fence);
+            sync->publish(poll, [device, fence](uint64_t timeout) {
+                auto result = Anvil::Vulkan::vkWaitForFences(device->get_device_vk(), 1, fence->get_fence_ptr(), VK_TRUE, timeout);
+                return result == VK_SUCCESS ? SyncObject::Result::Signaled :
+                    result == VK_TIMEOUT ? SyncObject::Result::Timeout : SyncObject::Result::Failed;
+            });
+            break;
+        }
         case OpenGL::CommandType::UPLOAD_TEXTURE_2D: {
             auto command = std::unique_ptr<OpenGL::UploadTexture2DCommand>(
                 static_cast<OpenGL::UploadTexture2DCommand*>(in_command_ptr.release()));
@@ -279,7 +329,12 @@ void OpenGL::VKScheduler::process_command(OpenGL::CommandBaseUniquePtr in_comman
         case OpenGL::CommandType::COPY_TEX_IMAGE_1D:           process_copy_tex_image_1D_command          (dynamic_cast<OpenGL::CopyTexImage1DCommand*>         (in_command_ptr.get() )); break;
         case OpenGL::CommandType::COPY_TEX_IMAGE_2D:           process_copy_tex_image_2D_command          (dynamic_cast<OpenGL::CopyTexImage2DCommand*>         (in_command_ptr.get() )); break;
         case OpenGL::CommandType::COPY_TEX_SUB_IMAGE_1D:       process_copy_tex_sub_image_1D_command      (dynamic_cast<OpenGL::CopyTexSubImage1DCommand*>      (in_command_ptr.get() )); break;
-        case OpenGL::CommandType::COPY_TEX_SUB_IMAGE_2D:       process_copy_tex_sub_image_2D_command      (dynamic_cast<OpenGL::CopyTexSubImage2DCommand*>      (in_command_ptr.get() )); break;
+        case OpenGL::CommandType::COPY_TEX_SUB_IMAGE_2D: {
+            auto command = std::unique_ptr<CopyTexSubImage2DCommand>(static_cast<CopyTexSubImage2DCommand*>(in_command_ptr.release()));
+            m_backend_ptr->get_frame_graph_ptr()->add_node(VKFrameGraphNodeUniquePtr(
+                new VKNodes::Blit(m_frontend_ptr, m_backend_ptr, std::move(command)), std::default_delete<IVKFrameGraphNode>()));
+            break;
+        }
         case OpenGL::CommandType::COPY_TEX_SUB_IMAGE_3D:       process_copy_tex_sub_image_3D_command      (dynamic_cast<OpenGL::CopyTexSubImage3DCommand*>      (in_command_ptr.get() )); break;
         case OpenGL::CommandType::DRAW_ARRAYS:                 process_draw_arrays_command                (std::move(in_command_ptr) );                                                   break;
         case OpenGL::CommandType::DRAW_ELEMENTS:               process_draw_elements_command              (dynamic_cast<OpenGL::DrawElementsCommand*>           (in_command_ptr.get() )); break;
@@ -294,14 +349,20 @@ void OpenGL::VKScheduler::process_command(OpenGL::CommandBaseUniquePtr in_comman
         case OpenGL::CommandType::MULTI_DRAW_ARRAYS:           process_multi_draw_arrays_command          (dynamic_cast<OpenGL::MultiDrawArraysCommand*>        (in_command_ptr.get() )); break;
         case OpenGL::CommandType::MULTI_DRAW_ELEMENTS:         process_multi_draw_elements_command        (dynamic_cast<OpenGL::MultiDrawElementsCommand*>      (in_command_ptr.get() )); break;
         case OpenGL::CommandType::PRESENT:                     process_present_command                    (dynamic_cast<OpenGL::PresentCommand*>                (in_command_ptr.get() )); break;
-        case OpenGL::CommandType::READ_PIXELS:                 process_read_pixels_command                (dynamic_cast<OpenGL::ReadPixelsCommand*>             (in_command_ptr.get() )); break;
+        case OpenGL::CommandType::READ_PIXELS:
+            process_read_pixels_command(std::unique_ptr<ReadPixelsCommand>(static_cast<ReadPixelsCommand*>(in_command_ptr.release()))); break;
         case OpenGL::CommandType::TEX_IMAGE_1D:                process_tex_image_1D_command               (dynamic_cast<OpenGL::TexImage1DCommand*>             (in_command_ptr.get() )); break;
         case OpenGL::CommandType::TEX_IMAGE_2D:                process_tex_image_2D_command               (dynamic_cast<OpenGL::TexImage2DCommand*>             (in_command_ptr.get() )); break;
         case OpenGL::CommandType::TEX_IMAGE_3D:                process_tex_image_3D_command               (dynamic_cast<OpenGL::TexImage3DCommand*>             (in_command_ptr.get() )); break;
         case OpenGL::CommandType::TEX_SUB_IMAGE_1D:            process_tex_sub_image_1D_command           (dynamic_cast<OpenGL::TexSubImage1DCommand*>          (in_command_ptr.get() )); break;
         case OpenGL::CommandType::TEX_SUB_IMAGE_2D:            process_tex_sub_image_2D_command           (dynamic_cast<OpenGL::TexSubImage2DCommand*>          (in_command_ptr.get() )); break;
         case OpenGL::CommandType::TEX_SUB_IMAGE_3D:            process_tex_sub_image_3D_command           (dynamic_cast<OpenGL::TexSubImage3DCommand*>          (in_command_ptr.get() )); break;
-        case OpenGL::CommandType::GENERATE_MIPMAP:                process_generate_mipmap_command               (dynamic_cast<OpenGL::GenerateMipmapCommand*>            (in_command_ptr.get() )); break;
+        case OpenGL::CommandType::GENERATE_MIPMAP: {
+            auto command = std::unique_ptr<GenerateMipmapCommand>(static_cast<GenerateMipmapCommand*>(in_command_ptr.release()));
+            m_backend_ptr->get_frame_graph_ptr()->add_node(VKFrameGraphNodeUniquePtr(
+                new VKNodes::Mipmap(std::move(command)), std::default_delete<IVKFrameGraphNode>()));
+            break;
+        }
         case OpenGL::CommandType::UNMAP_BUFFER:                process_unmap_buffer_command               (dynamic_cast<OpenGL::UnmapBufferCommand*>            (in_command_ptr.get() )); break;
         case OpenGL::CommandType::VALIDATE_PROGRAM:            process_validate_program_command           (dynamic_cast<OpenGL::ValidateProgramCommand*>        (in_command_ptr.get() )); break;
 
@@ -362,8 +423,18 @@ void OpenGL::VKScheduler::process_compressed_tex_sub_image_3D_command(OpenGL::Co
 void OpenGL::VKScheduler::process_copy_buffer_sub_data_command(OpenGL::CopyBufferSubDataCommand* in_command_ptr)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
-    vkgl_not_implemented();
+    const auto& src = in_command_ptr->read_buffer_ptr->get_payload();
+    const auto& dst = in_command_ptr->write_buffer_ptr->get_payload();
+    auto manager = m_backend_ptr->get_buffer_manager_ptr();
+    auto source = manager->acquire_object(src.id, src.object_creation_time, src.time_marker);
+    auto destination = manager->acquire_object(dst.id, dst.object_creation_time, dst.time_marker);
+    if (!source || !destination) return;
+    auto command = std::unique_ptr<CopyBufferSubDataCommand>(new CopyBufferSubDataCommand(
+        std::move(in_command_ptr->read_buffer_ptr), in_command_ptr->read_offset, in_command_ptr->size,
+        std::move(in_command_ptr->write_buffer_ptr), in_command_ptr->write_offset));
+    m_backend_ptr->get_frame_graph_ptr()->add_node(VKFrameGraphNodeUniquePtr(
+        new VKNodes::BufferCopy(std::move(source), std::move(destination), std::move(command)),
+        std::default_delete<IVKFrameGraphNode>()));
 }
 
 void OpenGL::VKScheduler::process_copy_tex_image_1D_command(OpenGL::CopyTexImage1DCommand* in_command_ptr)
@@ -445,11 +516,12 @@ void OpenGL::VKScheduler::process_draw_elements_command(OpenGL::DrawElementsComm
                                                  m_backend_ptr,
                                                  std::move(in_command_ptr->state_reference_ptr),
                                                  std::move(in_command_ptr->state_binding_references_ptr),
-                                                 0, /* in_first */
+                                                 in_command_ptr->base_vertex,
                                                  in_command_ptr->count,
                                                  in_command_ptr->mode,
                                                  in_command_ptr->type,
-                                                 in_command_ptr->index_buffer_offset);
+                                                 in_command_ptr->index_buffer_offset, in_command_ptr->instances,
+                                                 std::move(in_command_ptr->ranges));
     }
 
     /* 2. Submit the node to frame graph manager. */
@@ -469,6 +541,10 @@ void OpenGL::VKScheduler::process_finish_command(OpenGL::FinishCommand* in_comma
     
     m_backend_ptr->get_frame_graph_ptr()->execute(true      /* in_block_until_finished */,
                                                   nullptr); /* in_opt_fence_ptr        */
+
+    for (const auto& fence : m_sync_fences)
+        Anvil::Vulkan::vkWaitForFences(m_backend_ptr->get_device_ptr()->get_device_vk(), 1, fence->get_fence_ptr(), VK_TRUE, UINT64_MAX);
+    m_sync_fences.clear();
 
     in_command_ptr->fence_ptr->signal();
 }
@@ -548,11 +624,19 @@ void OpenGL::VKScheduler::process_present_command(OpenGL::PresentCommand* in_com
     backend_frame_graph_ptr->add_node(std::move(node_ptr) );
 }
 
-void OpenGL::VKScheduler::process_read_pixels_command(OpenGL::ReadPixelsCommand* in_command_ptr)
+void OpenGL::VKScheduler::process_read_pixels_command(std::unique_ptr<OpenGL::ReadPixelsCommand> in_command_ptr)
 {
-    FUN_ENTRY(DEBUG_DEPTH);
-    
-    vkgl_not_implemented();
+    const auto result = in_command_ptr->result;
+    const auto count = in_command_ptr->width * in_command_ptr->height;
+    auto graph = m_backend_ptr->get_frame_graph_ptr();
+    graph->add_node(VKFrameGraphNodeUniquePtr(new VKNodes::ReadPixels(m_frontend_ptr, m_backend_ptr, std::move(in_command_ptr)),
+        std::default_delete<IVKFrameGraphNode>()));
+    graph->execute(true, nullptr);
+    if (result->texel_size && result->staging) {
+        result->bytes.resize(count * result->texel_size);
+        result->success = result->staging->read(0, result->bytes.size(), result->bytes.data());
+    }
+    result->staging.reset();
 }
 
 void OpenGL::VKScheduler::process_tex_image_1D_command(OpenGL::TexImage1DCommand* in_command_ptr)

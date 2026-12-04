@@ -7,6 +7,7 @@
 
 #include "OpenGL/backend/vk_backend.h"
 #include "OpenGL/backend/vk_frame_graph_node.h"
+#include "OpenGL/draw_geometry.h"
 
 namespace OpenGL
 {
@@ -31,7 +32,8 @@ namespace OpenGL
                                                     const GLsizei&                                   in_count,
                                                     const OpenGL::DrawCallMode&                      in_mode,
                                                     const OpenGL::DrawCallIndexType&                 in_opt_index_data_type,
-                                                    const GLuint&                                    in_opt_index_buffer_offset);
+                                                    const GLuint&                                    in_opt_index_buffer_offset, GLsizei instances = 1,
+                                                    std::vector<DrawGeometry::IndexedRange> ranges = {});
 
             ~Draw();
 
@@ -136,6 +138,7 @@ namespace OpenGL
             Anvil::DescriptorSetGroupUniquePtr               m_descriptor_set_group_ptr;
             const DrawType                                   m_type;
             bool                                             m_resources_valid = false;
+            std::vector<DrawGeometry::IndexedRange> m_ranges;
 
             OpenGL::VKBufferReferenceUniquePtr              m_index_buffer_reference_ptr;
             std::vector<OpenGL::VKBufferReferenceUniquePtr> m_owned_buffer_reference_ptrs;
@@ -144,6 +147,7 @@ namespace OpenGL
 
             struct Args
             {
+                GLsizei instances = 1;
                 GLsizei                   count;
                 GLint                     first;
                 GLuint                    index_buffer_offset;

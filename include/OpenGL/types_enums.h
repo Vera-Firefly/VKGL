@@ -436,6 +436,8 @@ namespace OpenGL
         Version,
         Viewport,
 
+        Vertex_Array_Binding,
+
         Unknown
     };
 

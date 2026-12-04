@@ -500,10 +500,12 @@ OpenGL::ContextProperty OpenGL::Utils::get_context_property_for_gl_enum(const GL
         case GL_UNPACK_SKIP_ROWS:                              result = OpenGL::ContextProperty::Unpack_Skip_Rows;                              break;
         case GL_UNPACK_SWAP_BYTES:                             result = OpenGL::ContextProperty::Unpack_Swap_Bytes;                             break;
         case GL_VERSION:                                       result = OpenGL::ContextProperty::Version;                                       break;
+        case GL_VERTEX_ARRAY_BINDING:                          result = OpenGL::ContextProperty::Vertex_Array_Binding; break;
         case GL_VIEWPORT:                                      result = OpenGL::ContextProperty::Viewport;                                      break;
 
         default:
         {
+            fprintf(stderr, "VKGL unsupported context property=0x%x\n", unsigned(in_enum));
             vkgl_assert_fail();
         }
     }
@@ -814,6 +816,7 @@ GLenum OpenGL::Utils::get_gl_enum_for_context_property(const OpenGL::ContextProp
         case OpenGL::ContextProperty::Unpack_Skip_Rows:                              result = GL_UNPACK_SKIP_ROWS;                              break;
         case OpenGL::ContextProperty::Unpack_Swap_Bytes:                             result = GL_UNPACK_SWAP_BYTES;                             break;
         case OpenGL::ContextProperty::Version:                                       result = GL_VERSION;                                       break;
+        case OpenGL::ContextProperty::Vertex_Array_Binding: result = GL_VERTEX_ARRAY_BINDING; break;
         case OpenGL::ContextProperty::Viewport:                                      result = GL_VIEWPORT;                                      break;
 
         default:
@@ -914,6 +917,7 @@ OpenGL::DrawBuffer OpenGL::Utils::get_draw_buffer_for_gl_enum(const GLenum& in_e
 
     switch (in_enum)
     {
+        case GL_NONE:             result = OpenGL::DrawBuffer::None;              break;
         case GL_BACK:              result = OpenGL::DrawBuffer::Back;              break;
         case GL_BACK_LEFT:         result = OpenGL::DrawBuffer::Back_Left;         break;
         case GL_BACK_RIGHT:        result = OpenGL::DrawBuffer::Back_Right;        break;
@@ -1508,6 +1512,7 @@ GLenum OpenGL::Utils::get_gl_enum_for_draw_buffer(const OpenGL::DrawBuffer& in_d
 
     switch (in_draw_buffer)
     {
+        case OpenGL::DrawBuffer::None:              result = GL_NONE;              break;
         case OpenGL::DrawBuffer::Back:              result = GL_BACK;              break;
         case OpenGL::DrawBuffer::Back_Left:         result = GL_BACK_LEFT;         break;
         case OpenGL::DrawBuffer::Back_Right:        result = GL_BACK_RIGHT;        break;
@@ -2272,6 +2277,7 @@ GLenum OpenGL::Utils::get_gl_enum_for_read_buffer(const OpenGL::ReadBuffer& in_r
 
     switch (in_read_buffer)
     {
+        case OpenGL::ReadBuffer::None:              result = GL_NONE;              break;
         case OpenGL::ReadBuffer::Back:              result = GL_BACK;              break;
         case OpenGL::ReadBuffer::Back_Left:         result = GL_BACK_LEFT;         break;
         case OpenGL::ReadBuffer::Back_Right:        result = GL_BACK_RIGHT;        break;
@@ -3202,6 +3208,7 @@ OpenGL::InternalFormat OpenGL::Utils::get_internal_format_for_gl_enum(const GLen
 
         default:
         {
+            fprintf(stderr, "VKGL unsupported internal format=0x%x\n", unsigned(in_enum));
             vkgl_assert_fail();
         }
     }
@@ -4582,6 +4589,7 @@ OpenGL::ReadBuffer OpenGL::Utils::get_read_buffer_for_gl_enum(const GLenum& in_e
 
     switch (in_enum)
     {
+        case GL_NONE:             result = OpenGL::ReadBuffer::None;              break;
         case GL_BACK:              result = OpenGL::ReadBuffer::Back;              break;
         case GL_BACK_LEFT:         result = OpenGL::ReadBuffer::Back_Left;         break;
         case GL_BACK_RIGHT:        result = OpenGL::ReadBuffer::Back_Right;        break;

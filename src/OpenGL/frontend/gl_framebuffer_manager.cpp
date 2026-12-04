@@ -68,7 +68,8 @@ OpenGL::GLFramebufferManager::Framebuffer::Framebuffer(const OpenGL::IGLLimits* 
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    /* Stub */
+    state.draw_buffer_per_color_output[0] = DrawBuffer::Color_Attachment0;
+    state.read_buffer = ReadBuffer::Color_Attachment0;
 }
 
 OpenGL::GLFramebufferManager::GLFramebufferManager(const OpenGL::IGLLimits*              in_limits_ptr,
@@ -149,6 +150,8 @@ OpenGL::GLFramebufferManagerUniquePtr OpenGL::GLFramebufferManager::create(const
                                      1, /* in_n  */
                                     &default_fb_draw_buffer);
     }
+
+    result_ptr->set_read_buffer(0, ReadBuffer::Back);
 
     /* If depth and/or stencil planes were requested, mark that in default FB's config, too. */
     {

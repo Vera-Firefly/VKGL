@@ -8,6 +8,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <utility>
 
 
 namespace OpenGL
@@ -31,9 +32,9 @@ namespace OpenGL
                       std::function<void(ReferenceBase<Payload>*) > in_on_reference_created_func,
                       std::function<void(ReferenceBase<Payload>*) > in_on_reference_destroyed_func,
                       std::function<ReferenceUniquePtr(Payload)>    in_acquire_reference_func)
-            :m_acquire_reference_func     (in_acquire_reference_func),
-             m_on_reference_created_func  (in_on_reference_created_func),
-             m_on_reference_destroyed_func(in_on_reference_destroyed_func),
+            :m_acquire_reference_func     (std::move(in_acquire_reference_func)),
+             m_on_reference_created_func  (std::move(in_on_reference_created_func)),
+             m_on_reference_destroyed_func(std::move(in_on_reference_destroyed_func)),
              m_payload                    (in_payload)
         {
             m_on_reference_created_func(this);

@@ -218,12 +218,16 @@ namespace OpenGL
 
     enum class FrameGraphNodeType
     {
+        Mipmap,
         Acquire_Swapchain_Image,
         Buffer_Data,
         Buffer_Sub_Data,
+        Buffer_Copy,
         Clear,
         Draw,
         Image_Upload,
+        Blit,
+        Read_Pixels,
         Present_Swapchain_Image,
 
         Unknown

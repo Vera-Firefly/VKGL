@@ -10,6 +10,7 @@
 #include "Anvil/include/wrappers/instance.h"
 #include "Anvil/include/wrappers/buffer.h"
 #include "Anvil/include/wrappers/image.h"
+#include "Anvil/include/misc/formats.h"
 #include "Common/logger.h"
 #include "Common/macros.h"
 #include "OpenGL/types.h"
@@ -28,8 +29,10 @@
 #include "OpenGL/frontend/gl_texture_manager.h"
 #include "OpenGL/frontend/gl_renderbuffer_manager.h"
 #include "OpenGL/frontend/gl_state_manager.h"
+#include "OpenGL/frontend/gl_limits.h"
 #include "OpenGL/utils_enum.h"
 #include "OpenGL/texture_upload.h"
+#include "OpenGL/pixel_readback.h"
 #include "OpenGL/uniform_data.h"
 #include "OpenGL/perf_scope.h"
 #include "Anvil/include/wrappers/queue.h"
@@ -88,6 +91,15 @@ OpenGL::VKBackend::~VKBackend()
 
     m_device_ptr.reset  ();
     m_instance_ptr.reset();
+}
+
+void OpenGL::VKBackend::release_frontend_references()
+{
+    m_scheduler_ptr.reset();
+    if (m_frame_graph_ptr) m_frame_graph_ptr->execute(true, nullptr);
+    m_frame_graph_ptr.reset();
+    m_thread_pool_ptr.reset();
+    if (m_spirv_manager_ptr) m_spirv_manager_ptr->release_frontend_references();
 }
 
 void OpenGL::VKBackend::buffer_data(const GLuint&     in_id,
@@ -338,8 +350,25 @@ void OpenGL::VKBackend::copy_buffer_sub_data(const GLuint&     in_read_buffer_id
                                              const GLsizeiptr& in_size)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
-    vkgl_not_implemented();
+    auto manager = m_frontend_ptr->get_buffer_manager_ptr();
+    auto state = m_frontend_ptr->get_state_manager_ptr();
+    if (!in_read_buffer_id || !in_write_buffer_id) { state->set_error(ErrorCode::Invalid_Operation); return; }
+    const auto read_size = manager->get_buffer_size(in_read_buffer_id, nullptr);
+    const auto write_size = manager->get_buffer_size(in_write_buffer_id, nullptr);
+    if (in_size < 0 || in_read_offset < 0 || in_write_offset < 0 ||
+        uint64_t(in_read_offset) > read_size || uint64_t(in_size) > read_size - uint64_t(in_read_offset) ||
+        uint64_t(in_write_offset) > write_size || uint64_t(in_size) > write_size - uint64_t(in_write_offset)) {
+        state->set_error(ErrorCode::Invalid_Value); return;
+    }
+    if (in_read_buffer_id == in_write_buffer_id && in_size &&
+        uint64_t(std::max(in_read_offset, in_write_offset) - std::min(in_read_offset, in_write_offset)) < uint64_t(in_size)) {
+        state->set_error(ErrorCode::Invalid_Value); return;
+    }
+    if (!in_size) return;
+    m_scheduler_ptr->submit(CommandBaseUniquePtr(new CopyBufferSubDataCommand(
+        manager->acquire_current_latest_snapshot_reference(in_read_buffer_id), in_read_offset, in_size,
+        manager->acquire_current_latest_snapshot_reference(in_write_buffer_id), in_write_offset),
+        std::default_delete<CommandBase>()));
 }
 
 void OpenGL::VKBackend::copy_tex_image_1d(const GLuint&                 in_id,
@@ -365,21 +394,7 @@ void OpenGL::VKBackend::copy_tex_image_2d(const GLuint&                 in_id,
                                           const GLint&                  in_border)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
-    auto 		gl_texture_reference_ptr = m_frontend_ptr->get_texture_manager_ptr()->acquire_current_latest_snapshot_reference(in_id);
-    const auto& gl_texture_creation_time = gl_texture_reference_ptr->get_payload().object_creation_time;
-    const auto& gl_texture_id            = gl_texture_reference_ptr->get_payload().id;
-    const auto& gl_texture_snapshot_time = gl_texture_reference_ptr->get_payload().time_marker;
-    
-    auto vk_image_reference_ptr = m_image_manager_ptr->acquire_object(gl_texture_id,
-                                                                              gl_texture_creation_time,
-                                                                              gl_texture_snapshot_time);
-
-    vkgl_assert(vk_image_reference_ptr != nullptr);
-    
-    auto vk_image_ptr = vk_image_reference_ptr->get_payload().image_ptr;
-    
-    vkgl_not_implemented();
+    copy_tex_sub_image_2d(in_id, in_level, 0, 0, in_x, in_y, in_width, in_height);
 }
 
 void OpenGL::VKBackend::copy_tex_sub_image_1d(const GLuint&  in_id,
@@ -404,21 +419,26 @@ void OpenGL::VKBackend::copy_tex_sub_image_2d(const GLuint&  in_id,
                                               const GLsizei& in_height)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
-    auto 		gl_texture_reference_ptr = m_frontend_ptr->get_texture_manager_ptr()->acquire_current_latest_snapshot_reference(in_id);
-    const auto& gl_texture_creation_time = gl_texture_reference_ptr->get_payload().object_creation_time;
-    const auto& gl_texture_id            = gl_texture_reference_ptr->get_payload().id;
-    const auto& gl_texture_snapshot_time = gl_texture_reference_ptr->get_payload().time_marker;
-    
-    auto vk_image_reference_ptr = m_image_manager_ptr->acquire_object(gl_texture_id,
-                                                                              gl_texture_creation_time,
-                                                                              gl_texture_snapshot_time);
-
-    vkgl_assert(vk_image_reference_ptr != nullptr);
-    
-    auto vk_image_ptr = vk_image_reference_ptr->get_payload().image_ptr;
-    
-    vkgl_not_implemented();
+    auto state = m_frontend_ptr->get_state_manager_ptr();
+    auto textures = m_frontend_ptr->get_texture_manager_ptr();
+    uint32_t layers = 0;
+    const std::vector<TextureMipStateUniquePtr>* mips = nullptr;
+    if (in_level < 0 || in_width < 0 || in_height < 0 || in_xoffset < 0 || in_yoffset < 0 ||
+        int64_t(in_x) + in_width > INT32_MAX || int64_t(in_y) + in_height > INT32_MAX) {
+        state->set_error(ErrorCode::Invalid_Value); return;
+    }
+    if (!textures->get_texture_mip_state_ptr(in_id, nullptr, &layers, &mips) || !mips ||
+        uint32_t(in_level) >= mips->size() || !mips->at(in_level) ||
+        uint64_t(in_xoffset) + in_width > mips->at(in_level)->width ||
+        uint64_t(in_yoffset) + in_height > mips->at(in_level)->height) {
+        state->set_error(ErrorCode::Invalid_Value); return;
+    }
+    if (!in_width || !in_height) return;
+    auto texture = textures->acquire_current_latest_snapshot_reference(in_id);
+    auto command = new CopyTexSubImage2DCommand(in_height, in_level, ReadBuffer::Unknown, std::move(texture),
+        in_width, in_xoffset, in_yoffset, in_x, in_y);
+    command->state = state->acquire_current_latest_snapshot_reference();
+    m_scheduler_ptr->submit(CommandBaseUniquePtr(command, std::default_delete<CommandBase>()));
 }
 
 void OpenGL::VKBackend::copy_tex_sub_image_3d(const GLuint&  in_id,
@@ -485,7 +505,7 @@ void OpenGL::VKBackend::draw_arrays(const OpenGL::DrawCallMode& in_mode,
         																		&spirv_id);
         vkgl_assert(spirv_id != UINT_MAX);
         
-        if (!update_texture_reference_for_uniform_resources(spirv_id, state_binding_references_ptr.get()))
+        if (!update_texture_reference_for_uniform_resources(spirv_id, state_manager_ptr->get_state(state_reference_ptr->get_payload().time_marker), state_binding_references_ptr.get()))
         {
             return;
         }
@@ -508,7 +528,7 @@ void OpenGL::VKBackend::draw_arrays(const OpenGL::DrawCallMode& in_mode,
 void OpenGL::VKBackend::draw_elements(const OpenGL::DrawCallMode&      in_mode,
                                       const GLsizei&                   in_count,
                                       const OpenGL::DrawCallIndexType& in_type,
-                                      const void*                      in_indices)
+                                      const void*                      in_indices, GLint base_vertex, GLsizei instances)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
@@ -536,7 +556,7 @@ void OpenGL::VKBackend::draw_elements(const OpenGL::DrawCallMode&      in_mode,
         																		&spirv_id);
         vkgl_assert(spirv_id != UINT_MAX);
         
-        if (!update_texture_reference_for_uniform_resources(spirv_id, state_binding_references_ptr.get()))
+        if (!update_texture_reference_for_uniform_resources(spirv_id, state_manager_ptr->get_state(state_reference_ptr->get_payload().time_marker), state_binding_references_ptr.get()))
         {
             return;
         }
@@ -551,7 +571,7 @@ void OpenGL::VKBackend::draw_elements(const OpenGL::DrawCallMode&      in_mode,
                                                                          in_mode,
                                                                          std::move(state_reference_ptr),
                                                                          std::move(state_binding_references_ptr),
-                                                                         in_type),
+                                                                         in_type, base_vertex, instances),
                                          std::default_delete<OpenGL::CommandBase>() );
 
     vkgl_assert(cmd_ptr != nullptr);
@@ -600,6 +620,20 @@ void OpenGL::VKBackend::finish()
         if ((seconds & (seconds - 1)) == 0)
             fprintf(stderr, "[VKGL wait] operation=frontend_finish elapsed_s=%u\n", seconds);
     }
+}
+
+void OpenGL::VKBackend::blit_framebuffer(const int32_t* source, const int32_t* destination,
+                                        BlitMaskBits mask, BlitFilter filter)
+{
+    auto snapshot = m_frontend_ptr->get_state_manager_ptr()->acquire_current_latest_snapshot_reference();
+    m_scheduler_ptr->submit(CommandBaseUniquePtr(new BlitFramebufferCommand(std::move(snapshot), source, destination, mask, filter),
+        std::default_delete<CommandBase>()));
+}
+
+void OpenGL::VKBackend::fence_sync(std::shared_ptr<SyncObject> sync)
+{
+    m_scheduler_ptr->submit(CommandBaseUniquePtr(new FenceSyncCommand(std::move(sync)),
+        std::default_delete<CommandBase>()));
 }
 
 void OpenGL::VKBackend::flush(VKGL::Fence* in_opt_fence_ptr)
@@ -1154,31 +1188,9 @@ void OpenGL::VKBackend::link_program(const GLuint& in_program_id)
     FUN_ENTRY(DEBUG_DEPTH);
     
     auto        frontend_program_manager_ptr = m_frontend_ptr->get_program_manager_ptr();
-    SPIRVBlobID spirv_blob_id                = UINT32_MAX;
-
-    /* 1. Grab the program reference. */
+    frontend_program_manager_ptr->begin_link(in_program_id);
     auto program_reference_ptr = frontend_program_manager_ptr->acquire_current_latest_snapshot_reference(in_program_id);
-
-    vkgl_assert(program_reference_ptr != nullptr);
-
-    /* 2. Schedule linking for the program reference. Two cases here:
-     *
-     * a) Given program ID + timestamp is not recognized. Linking needs to be performed.
-     * b) Otherwise, the request is redundant.
-     */
-    const auto time_marker = program_reference_ptr->get_payload().time_marker;
-
-    if (!m_spirv_manager_ptr->get_spirv_blob_id_for_program_reference(in_program_id,
-                                                                      time_marker,
-                                                                     &spirv_blob_id) )
-    {
-        /* a) */
-        m_spirv_manager_ptr->register_program(std::move(program_reference_ptr) );
-    }
-    else
-    {
-        /* b) - nop */
-    }
+    m_spirv_manager_ptr->register_program(std::move(program_reference_ptr));
 }
 
 void* OpenGL::VKBackend::map_buffer(const GLuint&               in_id,
@@ -1232,7 +1244,8 @@ void OpenGL::VKBackend::multi_draw_arrays(const OpenGL::DrawCallMode& in_mode,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    for (GLsizei i = 0; i < in_drawcount; ++i)
+        if (in_count_ptr[i] > 0) draw_arrays(in_mode, in_first_ptr[i], in_count_ptr[i]);
 }
 
 void OpenGL::VKBackend::multi_draw_elements(const OpenGL::DrawCallMode&      in_mode,
@@ -1243,7 +1256,27 @@ void OpenGL::VKBackend::multi_draw_elements(const OpenGL::DrawCallMode&      in_
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    multi_draw_elements_base_vertex(in_mode, in_count_ptr, in_type, in_indices_ptr, in_drawcount, nullptr);
+}
+
+void OpenGL::VKBackend::multi_draw_elements_base_vertex(DrawCallMode mode, const GLsizei* counts,
+    DrawCallIndexType type, const void* const* indices, GLsizei drawcount, const GLint* vertices)
+{
+    std::vector<DrawGeometry::IndexedRange> ranges;
+    ranges.reserve(drawcount);
+    for (GLsizei i = 0; i < drawcount; ++i)
+        if (counts[i] > 0) ranges.push_back({counts[i], static_cast<uint32_t>(reinterpret_cast<uintptr_t>(indices[i])), vertices ? vertices[i] : 0});
+    if (ranges.empty()) return;
+    auto manager = m_frontend_ptr->get_state_manager_ptr();
+    auto state = manager->acquire_current_latest_snapshot_reference();
+    auto bindings = VKUtils::create_gl_context_state_binding_references(m_frontend_ptr, state.get());
+    const auto& program = bindings->program_reference_ptr->get_payload();
+    SPIRVBlobID spirv = UINT_MAX;
+    if (!m_spirv_manager_ptr->get_spirv_blob_id_for_program_reference(program.id, program.time_marker, &spirv) ||
+        !update_texture_reference_for_uniform_resources(spirv, manager->get_state(state->get_payload().time_marker), bindings.get())) return;
+    auto command = new DrawElementsCommand(ranges.front().count, 0, mode, std::move(state), std::move(bindings), type);
+    command->ranges = std::move(ranges);
+    m_scheduler_ptr->submit(CommandBaseUniquePtr(command, std::default_delete<CommandBase>()));
 }
 
 VkBool32 OpenGL::VKBackend::on_debug_callback_received(Anvil::DebugMessageSeverityFlags in_severity,
@@ -1514,12 +1547,15 @@ void OpenGL::VKBackend::present()
         m_profile_finish_ms = m_profile_upload_ms = m_profile_map_ms = 0;
     }
 
-    // Retire completed submissions before waiting on their host fences. The
-    // scheduler otherwise has no more work that would signal those fences.
+    // Wait only for the oldest frame when all swapchain slots are occupied.
     const auto n_swapchain_images = m_swapchain_manager_ptr->get_n_swapchain_images();
-    if (m_enqueued_present_fence_ptrs.size() >= n_swapchain_images) finish();
-    while (m_enqueued_present_fence_ptrs.size() >= n_swapchain_images)
+    if (m_enqueued_present_fence_ptrs.size() >= n_swapchain_images) {
+        VKGL::Fence completion;
+        m_scheduler_ptr->submit(CommandBaseUniquePtr(new RetirePresentCommand(
+            m_enqueued_present_fence_ptrs.front().get(), &completion), std::default_delete<CommandBase>()));
+        completion.wait();
         m_enqueued_present_fence_ptrs.erase(m_enqueued_present_fence_ptrs.begin());
+    }
     
     {
         /* Submit the request to the backend thread. */
@@ -1559,7 +1595,57 @@ void OpenGL::VKBackend::read_pixels(const int32_t&             in_x,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    auto manager = m_frontend_ptr->get_state_manager_ptr();
+    if (!in_width || !in_height) return;
+    if (in_width > INT32_MAX || in_height > INT32_MAX || in_width > SIZE_MAX / in_height / 16) {
+        manager->set_error(ErrorCode::Invalid_Value); return;
+    }
+    const auto& pack = manager->get_pixel_store_state();
+    TextureUpload::Unpack layout = {pack.pack_alignment, pack.pack_row_length, pack.pack_skip_rows,
+        pack.pack_skip_pixels, pack.pack_swap_bytes};
+    const unsigned channels = in_format == PixelFormat::Depth_Component ? 1 : TextureUpload::components(in_format);
+    const unsigned bytes = in_type == PixelType::Float || in_type == PixelType::Unsigned_Int ? 4 :
+        in_type == PixelType::Unsigned_Short ? 2 : in_type == PixelType::Unsigned_Byte ? 1 : 0;
+    size_t stride, offset, required;
+    if (!channels || !bytes || !TextureUpload::source_layout(in_width, in_height, channels * bytes, layout, stride, offset, required)) {
+        manager->set_error(ErrorCode::Invalid_Enum); return;
+    }
+    auto state = manager->get_state();
+    auto binding = state->nonindexed_buffer_proxy_binding_ptrs.find(BufferTarget::Pixel_Pack_Buffer);
+    const GLuint pbo = binding != state->nonindexed_buffer_proxy_binding_ptrs.end() && binding->second ? binding->second->get_payload().id : 0;
+    const auto pointer_offset = reinterpret_cast<uintptr_t>(out_pixels_ptr);
+    if (pbo) {
+        const auto buffers = m_frontend_ptr->get_buffer_manager_ptr();
+        const auto size = buffers->get_buffer_size(pbo, nullptr);
+        if (pointer_offset > size || required > size - pointer_offset || buffers->get_buffer_map_pointer(pbo, nullptr)) {
+            manager->set_error(ErrorCode::Invalid_Operation); return;
+        }
+    } else if (!out_pixels_ptr) { manager->set_error(ErrorCode::Invalid_Value); return; }
+    auto result = std::make_shared<ReadPixelsCommand::Result>();
+    auto command = new ReadPixelsCommand(in_format, in_height, ReadBuffer::Unknown, out_pixels_ptr, in_type, in_width, in_x, in_y);
+    command->state = manager->acquire_current_latest_snapshot_reference();
+    command->result = result;
+    m_scheduler_ptr->submit(CommandBaseUniquePtr(command, std::default_delete<CommandBase>()));
+    finish();
+    if (!result->success) { manager->set_error(ErrorCode::Invalid_Operation); return; }
+    PixelReadback::Storage storage;
+    switch (Anvil::Format(result->format)) {
+        case Anvil::Format::D16_UNORM: case Anvil::Format::D16_UNORM_S8_UINT: storage = PixelReadback::Storage::Depth16; break;
+        case Anvil::Format::D24_UNORM_S8_UINT: case Anvil::Format::X8_D24_UNORM_PACK32: storage = PixelReadback::Storage::Depth24; break;
+        case Anvil::Format::D32_SFLOAT: case Anvil::Format::D32_SFLOAT_S8_UINT: storage = PixelReadback::Storage::Depth32F; break;
+        case Anvil::Format::B8G8R8A8_UNORM: case Anvil::Format::B8G8R8A8_SRGB: storage = PixelReadback::Storage::BGRA8; break;
+        default: storage = PixelReadback::Storage::RGBA8; break;
+    }
+    std::vector<uint8_t> converted;
+    if (!PixelReadback::convert(result->bytes, in_width, in_height, storage, result->flip_rows, in_format, in_type, layout, converted)) {
+        manager->set_error(ErrorCode::Invalid_Operation); return;
+    }
+    const size_t row_bytes = in_width * channels * bytes;
+    for (size_t row = 0; row < in_height; ++row) {
+        const size_t at = offset + row * stride;
+        if (pbo) buffer_sub_data(pbo, pointer_offset + at, row_bytes, converted.data() + at);
+        else memcpy(static_cast<uint8_t*>(out_pixels_ptr) + at, converted.data() + at, row_bytes);
+    }
 }
 
 void OpenGL::VKBackend::renderbuffer_storage(const GLuint&                 in_id,
@@ -1620,6 +1706,13 @@ void OpenGL::VKBackend::set_frontend_callback(const OpenGL::IContextObjectManage
 
         goto end;
     }
+
+    m_frontend_ptr->get_texture_manager_ptr()->set_deletion_callback([this](GLuint id, TimeMarker creation) {
+        m_image_manager_ptr->destroy_object(id, creation);
+    });
+    m_frontend_ptr->get_renderbuffer_manager_ptr()->set_deletion_callback([this](GLuint id, TimeMarker creation) {
+        m_image_manager_ptr->destroy_object(id, creation);
+    });
 
     m_gfx_pipeline_manager_ptr = OpenGL::VKGFXPipelineManager::create(this,
                                                                       m_frontend_ptr);
@@ -1850,19 +1943,54 @@ void OpenGL::VKBackend::tex_sub_image_3d(const GLuint&              in_id,
 void OpenGL::VKBackend::generate_mipmap(const GLuint&              in_id)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
-    auto 		texture_reference_ptr = m_frontend_ptr->get_texture_manager_ptr()->acquire_current_latest_snapshot_reference(in_id);
-
-    vkgl_assert(texture_reference_ptr != nullptr);
-
-    OpenGL::CommandBaseUniquePtr cmd_ptr(new OpenGL::GenerateMipmapCommand(std::move(texture_reference_ptr) ),
-                                         std::default_delete<OpenGL::CommandBase>() );
-
-    vkgl_assert(cmd_ptr != nullptr);
-
-    m_scheduler_ptr->submit(std::move(cmd_ptr) );
-    
-    vkgl_not_implemented();
+    auto textures = m_frontend_ptr->get_texture_manager_ptr();
+    auto errors = m_frontend_ptr->get_state_manager_ptr();
+    const TextureState* state = nullptr;
+    const std::vector<TextureMipStateUniquePtr>* mips = nullptr;
+    uint32_t layers = 0;
+    TextureTarget target;
+    textures->get_texture_target(in_id, &target);
+    textures->get_texture_state_ptr(in_id, nullptr, &state);
+    textures->get_texture_mip_state_ptr(in_id, nullptr, &layers, &mips);
+    if (target != TextureTarget::_2D || !state || !mips || state->base_level < 0 ||
+        uint32_t(state->base_level) >= mips->size() || !mips->at(state->base_level)) {
+        errors->set_error(ErrorCode::Invalid_Operation); return;
+    }
+    const auto base = uint32_t(state->base_level);
+    const auto max_level = state->max_level;
+    const auto mip = *mips->at(base);
+    if (!mip.width || !mip.height || max_level < int32_t(base)) {
+        errors->set_error(ErrorCode::Invalid_Operation); return;
+    }
+    auto reference = textures->acquire_current_latest_snapshot_reference(in_id);
+    const auto& payload = reference->get_payload();
+    auto image = m_image_manager_ptr->acquire_object(payload.id, payload.object_creation_time, payload.time_marker);
+    if (!image) { errors->set_error(ErrorCode::Out_Of_Memory); return; }
+    const auto vk_image = image->get_payload().image_ptr;
+    const auto format = vk_image->get_create_info_ptr()->get_format();
+    const auto features = m_device_ptr->get_physical_device_format_properties(format).optimal_tiling_capabilities;
+    const auto aspects = vk_image->get_subresource_range().aspect_mask;
+    if (aspects != Anvil::ImageAspectFlagBits::COLOR_BIT ||
+        vk_image->get_create_info_ptr()->get_sample_count() != Anvil::SampleCountFlagBits::_1_BIT ||
+        (features & Anvil::FormatFeatureFlagBits::BLIT_SRC_BIT) == 0 ||
+        (features & Anvil::FormatFeatureFlagBits::BLIT_DST_BIT) == 0) {
+        errors->set_error(ErrorCode::Invalid_Operation); return;
+    }
+    uint32_t last = base;
+    for (auto size = std::max(mip.width, mip.height); size > 1 && last < uint32_t(max_level); size >>= 1) ++last;
+    if (last >= vk_image->get_n_mipmaps()) { errors->set_error(ErrorCode::Invalid_Operation); return; }
+    if (last == base) return;
+    for (uint32_t level = base + 1; level <= last; ++level)
+        textures->set_texture_mip_properties(in_id, level, mip.internal_format,
+            std::max(1u, mip.width >> (level - base)), std::max(1u, mip.height >> (level - base)),
+            mip.depth, 0, mip.samples, mip.fixed_sample_locations);
+    auto command = new GenerateMipmapCommand(textures->acquire_current_latest_snapshot_reference(in_id));
+    command->image = std::move(image);
+    command->base = base; command->last = last;
+    const auto format_type = Anvil::Formats::get_format_type(format);
+    command->linear = format_type != Anvil::FormatType::SINT && format_type != Anvil::FormatType::UINT &&
+        (features & Anvil::FormatFeatureFlagBits::SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    m_scheduler_ptr->submit(CommandBaseUniquePtr(command, std::default_delete<CommandBase>()));
 }
 
 void OpenGL::VKBackend::update_uniform_data(const GLuint&              in_id,
@@ -1873,6 +2001,11 @@ void OpenGL::VKBackend::update_uniform_data(const GLuint&              in_id,
     FUN_ENTRY(DEBUG_DEPTH);
     // GL explicitly permits updates to location -1 (an inactive uniform).
     if (in_location == -1 || in_count == 0) return;
+    auto* state_manager = m_frontend_ptr->get_state_manager_ptr();
+    if (in_id == 0 || in_count < 0) {
+        state_manager->set_error(in_count < 0 ? ErrorCode::Invalid_Value : ErrorCode::Invalid_Operation);
+        return;
+    }
     
     bool result 						= false;
     uint32_t n_binding 					= UINT_MAX;
@@ -1884,19 +2017,28 @@ void OpenGL::VKBackend::update_uniform_data(const GLuint&              in_id,
         m_frontend_ptr->get_program_manager_ptr()->get_program_post_link_data_ptr(frontend_program_reference_ptr->get_payload().id,
         																&frontend_program_reference_ptr->get_payload().time_marker,
         																&post_link_data_ptr);
-        vkgl_assert(post_link_data_ptr != nullptr);
+        if (!post_link_data_ptr) {
+            state_manager->set_error(ErrorCode::Invalid_Operation);
+            return;
+        }
     }
     
-    OpenGL::SPIRVBlobID spirv_id;
+    OpenGL::SPIRVBlobID spirv_id = UINT32_MAX;
     {
         result = m_spirv_manager_ptr->get_spirv_blob_id_for_program_reference(frontend_program_reference_ptr->get_payload().id,
         																frontend_program_reference_ptr->get_payload().time_marker,
         																&spirv_id);
-    	vkgl_assert(result != false);
+        if (!result) {
+            state_manager->set_error(ErrorCode::Invalid_Operation);
+            return;
+        }
     }
 	
 	auto uniform_resources_ptr = m_spirv_manager_ptr->get_uniform_resources(spirv_id);
-	vkgl_assert(uniform_resources_ptr != nullptr);
+	if (!uniform_resources_ptr) {
+        state_manager->set_error(ErrorCode::Invalid_Operation);
+        return;
+    }
 	
     if (in_location < 0 || static_cast<size_t>(in_location) >= post_link_data_ptr->active_uniforms.size()) return;
     int32_t elements_num = std::min(in_count, static_cast<GLsizei>(post_link_data_ptr->active_uniforms.at(in_location).size));
@@ -1915,7 +2057,10 @@ void OpenGL::VKBackend::update_uniform_data(const GLuint&              in_id,
 				
 				n_binding = current_active_uniform_block.binding_point;
     		}
-    		vkgl_assert(n_binding < uniform_resources_ptr->size() );
+            if (n_binding >= uniform_resources_ptr->size()) {
+                state_manager->set_error(ErrorCode::Invalid_Operation);
+                return;
+            }
         }
 	}
 	
@@ -1994,11 +2139,40 @@ bool OpenGL::VKBackend::unmap_buffer(const GLuint& in_id)
 void OpenGL::VKBackend::validate_program(const GLuint& in_program_id)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
-    vkgl_not_implemented();
+    auto programs = m_frontend_ptr->get_program_manager_ptr();
+    auto state = m_frontend_ptr->get_state_manager_ptr();
+    if (!programs->has_object(in_program_id)) { state->set_error(ErrorCode::Invalid_Value); return; }
+    SPIRVBlobID blob = UINT32_MAX;
+    bool linked = false;
+    const PostLinkData* post = nullptr;
+    if (!programs->get_program_backend_spirv_blob_id(in_program_id, nullptr, &blob) || blob == UINT32_MAX ||
+        !m_spirv_manager_ptr->get_program_link_status(blob, &linked, nullptr) || !linked) {
+        programs->set_validation_result(in_program_id, false, "Program has no successfully linked executable."); return;
+    }
+    programs->get_program_post_link_data_ptr(in_program_id, nullptr, &post);
+    if (!post || !m_spirv_manager_ptr->build_uniform_resources(blob, post)) {
+        programs->set_validation_result(in_program_id, false, "Program resources could not be allocated."); return;
+    }
+    auto resources = m_spirv_manager_ptr->get_uniform_resources(blob);
+    std::unordered_map<uint32_t, VariableType> sampler_types;
+    for (const auto& uniform : post->active_uniforms) {
+        if (uniform.binding_point < 0 || uint32_t(uniform.binding_point) >= resources->size()) continue;
+        const auto& resource = resources->at(uniform.binding_point);
+        if (!resource.is_sampler) continue;
+        for (const auto& sampler : resource.samplers) {
+            if (sampler.texture_unit >= m_frontend_ptr->get_limits_ptr()->get_max_combined_texture_image_units()) {
+                programs->set_validation_result(in_program_id, false, "Sampler texture unit exceeds the context limit."); return;
+            }
+            const auto previous = sampler_types.emplace(sampler.texture_unit, uniform.type);
+            if (!previous.second && previous.first->second != uniform.type) {
+                programs->set_validation_result(in_program_id, false, "Different sampler types use the same texture unit."); return;
+            }
+        }
+    }
+    programs->set_validation_result(in_program_id, true, "");
 }
 
-bool OpenGL::VKBackend::update_texture_reference_for_uniform_resources(const OpenGL::SPIRVBlobID& in_spirv_id, OpenGL::GLContextStateBindingReferences* bindings)
+bool OpenGL::VKBackend::update_texture_reference_for_uniform_resources(const OpenGL::SPIRVBlobID& in_spirv_id, const OpenGL::ContextState* frontend_context_state_ptr, OpenGL::GLContextStateBindingReferences* bindings)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
@@ -2009,11 +2183,6 @@ bool OpenGL::VKBackend::update_texture_reference_for_uniform_resources(const Ope
     bindings->uniform_snapshots.resize(uniform_resources_ptr->size());
     if (uniform_resources_ptr->size() > 0)
     {
-        auto state_manager_ptr   = m_frontend_ptr->get_state_manager_ptr();
-        auto state_reference_ptr = state_manager_ptr->acquire_current_latest_snapshot_reference();
-        vkgl_assert(state_reference_ptr != nullptr);
-        
-        auto frontend_context_state_ptr = state_manager_ptr->get_state(state_reference_ptr->get_payload().time_marker);
         vkgl_assert(frontend_context_state_ptr != nullptr);
         
     	for (uint32_t n_uniform_resource = 0;

@@ -24,6 +24,10 @@
 #include "misc/object_tracker.h"
 #include "misc/rendering_surface_create_info.h"
 #include "misc/window.h"
+#if defined(__ANDROID__)
+#include <android/native_window.h>
+#include <algorithm>
+#endif
 #include "wrappers/instance.h"
 #include "wrappers/physical_device.h"
 #include "wrappers/pipeline_layout.h"
@@ -167,6 +171,15 @@ void Anvil::RenderingSurface::cache_surface_properties()
         {
             m_height = result_caps.capabilities.current_extent.height;
             m_width  = result_caps.capabilities.current_extent.width;
+            #if defined(__ANDROID__)
+            if (window_ptr && window_ptr->get_platform() == Anvil::WINDOW_PLATFORM_ANDROID) {
+                auto window = window_ptr->get_handle();
+                m_width = std::min(result_caps.capabilities.max_image_extent.width,
+                    std::max(result_caps.capabilities.min_image_extent.width, static_cast<uint32_t>(std::max(1, ANativeWindow_getWidth(window)))));
+                m_height = std::min(result_caps.capabilities.max_image_extent.height,
+                    std::max(result_caps.capabilities.min_image_extent.height, static_cast<uint32_t>(std::max(1, ANativeWindow_getHeight(window)))));
+            }
+            #endif
         }
         else
         {
@@ -701,12 +714,23 @@ void Anvil::RenderingSurface::update_surface_extents() const
         {
             m_height = surface_caps.current_extent.height;
             m_width  = surface_caps.current_extent.width;
+            #if defined(__ANDROID__)
+            if (window_ptr && window_ptr->get_platform() == Anvil::WINDOW_PLATFORM_ANDROID) {
+                // Android scales swapchain buffers to the window's display bounds.
+                auto window = window_ptr->get_handle();
+                m_width = std::min(surface_caps.max_image_extent.width,
+                    std::max(surface_caps.min_image_extent.width, static_cast<uint32_t>(std::max(1, ANativeWindow_getWidth(window)))));
+                m_height = std::min(surface_caps.max_image_extent.height,
+                    std::max(surface_caps.min_image_extent.height, static_cast<uint32_t>(std::max(1, ANativeWindow_getHeight(window)))));
+            }
+            #endif
         }
         else
         {
             anvil_assert(m_height == surface_caps.current_extent.height);
             anvil_assert(m_width  == surface_caps.current_extent.width);
         }
+        m_physical_device_capabilities.at(physical_device_ptr->get_device_group_device_index()).capabilities = surface_caps;
     }
 
 end:

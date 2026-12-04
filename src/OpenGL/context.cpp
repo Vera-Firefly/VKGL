@@ -1,3 +1,4 @@
+#include "OpenGL/info_log.h"
 /* VKGL (c) 2018 Dominik Witczak
  *
  * This code is licensed under MIT license (see LICENSE.txt for details)
@@ -6,6 +7,7 @@
 #include "Common/types.h"
 #include "OpenGL/types.h"
 #include "OpenGL/context.h"
+#include "OpenGL/converters.h"
 #include "OpenGL/uniform_data.h"
 #include "OpenGL/frontend/gl_buffer_manager.h"
 #include "OpenGL/frontend/gl_program_manager.h"
@@ -468,6 +470,7 @@ OpenGL::Context::~Context()
     
     /* Before continuing, flush any outstanding commands & wait till they complete GPU-side */
     finish();
+    m_backend_gl_callbacks_ptr->release_frontend_references();
 
     /* Go on.. */
     m_gl_compatibility_manager_ptr.reset();
@@ -700,16 +703,6 @@ void OpenGL::Context::bind_framebuffer(const OpenGL::FramebufferTarget& in_targe
         m_gl_state_manager_ptr->set_bound_framebuffer_object(in_target,
                                                              std::move(fb_handle_ptr) );
     	
-    	{
-    		if (in_framebuffer == 0)
-    		{
-            	set_draw_buffer(OpenGL::DrawBuffer::Back);
-            }
-            else
-            {
-            	set_draw_buffer(OpenGL::DrawBuffer::Color_Attachment0);
-            }
-    	}
 	}
 }
 
@@ -786,7 +779,20 @@ void OpenGL::Context::blit_framebuffer(const GLint&                in_src_x0,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    if (in_mask & ~(BLIT_MASK_BIT_COLOR_BUFFER | BLIT_MASK_BIT_DEPTH_BUFFER | BLIT_MASK_BIT_STENCIL_BUFFER)) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return;
+    }
+    if (in_filter != BlitFilter::Nearest && in_filter != BlitFilter::Linear) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Enum); return;
+    }
+    if (in_filter == BlitFilter::Linear && (in_mask & (BLIT_MASK_BIT_DEPTH_BUFFER | BLIT_MASK_BIT_STENCIL_BUFFER))) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Operation); return;
+    }
+    if (!in_mask || in_src_x0 == in_src_x1 || in_src_y0 == in_src_y1 ||
+        in_dst_x0 == in_dst_x1 || in_dst_y0 == in_dst_y1) return;
+    const int32_t source[] = {in_src_x0, in_src_y0, in_src_x1, in_src_y1};
+    const int32_t destination[] = {in_dst_x0, in_dst_y0, in_dst_x1, in_dst_y1};
+    m_backend_gl_callbacks_ptr->blit_framebuffer(source, destination, in_mask, in_filter);
 }
 
 void OpenGL::Context::buffer_data(const OpenGL::BufferTarget& in_target,
@@ -948,9 +954,22 @@ OpenGL::WaitResult OpenGL::Context::client_wait_sync(const GLsync&              
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
-
-    return OpenGL::WaitResult::Unknown;
+    auto it = m_sync_objects.find(in_sync);
+    if (it == m_sync_objects.end()) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value);
+        return WaitResult::Wait_Failed;
+    }
+    if (in_flags & ~WaitSyncBit::Sync_Flush_Commands_Bit) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value);
+        return WaitResult::Wait_Failed;
+    }
+    const auto status = it->second->poll();
+    if (status == SyncObject::Result::Signaled) return WaitResult::Already_Signaled;
+    if (status == SyncObject::Result::Failed) return WaitResult::Wait_Failed;
+    if (!in_timeout) return WaitResult::Timeout_Expired;
+    const auto result = it->second->wait(in_timeout);
+    return result == SyncObject::Result::Signaled ? WaitResult::Condition_Satisfied :
+        result == SyncObject::Result::Timeout ? WaitResult::Timeout_Expired : WaitResult::Wait_Failed;
 }
 
 void OpenGL::Context::compile_shader(const GLuint& in_shader)
@@ -1510,9 +1529,6 @@ void OpenGL::Context::delete_program(const GLuint& in_id)
         m_gl_program_manager_ptr->delete_ids(1, /* in_n_ids */
                                             &in_id);
     
-        m_backend_gl_callbacks_ptr->on_objects_destroyed(OpenGL::ObjectType::Program,
-                                                         1,
-                                                        &in_id);
 	}
 }
 
@@ -1562,7 +1578,6 @@ void OpenGL::Context::delete_renderbuffers(const GLsizei& in_n,
     {
         if (m_gl_renderbuffer_manager_ptr->is_alive_id(in_renderbuffers_ptr[n]) )
         {
-            m_backend_gl_callbacks_ptr->on_objects_destroyed(OpenGL::ObjectType::Renderbuffer, 1, in_renderbuffers_ptr + n);
             result = m_gl_renderbuffer_manager_ptr->delete_ids(1,
                                                                in_renderbuffers_ptr + n);
         
@@ -1597,7 +1612,8 @@ void OpenGL::Context::delete_sync(const GLsync& in_sync)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    if (in_sync && !m_sync_objects.erase(in_sync))
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value);
 }
 
 void OpenGL::Context::delete_textures(const GLsizei& in_n,
@@ -1616,7 +1632,6 @@ void OpenGL::Context::delete_textures(const GLsizei& in_n,
     {
         if (m_gl_texture_manager_ptr->is_alive_id(in_ids_ptr[n]) )
         {
-            m_backend_gl_callbacks_ptr->on_objects_destroyed(OpenGL::ObjectType::Texture, 1, in_ids_ptr + n);
             result = m_gl_texture_manager_ptr->delete_ids(1,
                                                          in_ids_ptr + n);
         
@@ -1685,7 +1700,8 @@ void OpenGL::Context::disable_indexed(const OpenGL::Capability& in_capability,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    if (in_capability != Capability::Blend) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Enum); return; }
+    m_gl_state_manager_ptr->set_blend_enabled(in_index, false);
 }
 
 void OpenGL::Context::disable_vertex_attrib_array(const GLuint& in_index)
@@ -1742,7 +1758,8 @@ void OpenGL::Context::draw_elements_base_vertex(const OpenGL::DrawCallMode&     
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    if (in_count < 0) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return; }
+    if (in_count) m_backend_gl_callbacks_ptr->draw_elements(in_mode, in_count, in_type, in_indices, in_basevertex);
 }
 
 void OpenGL::Context::draw_elements_instanced(const OpenGL::DrawCallMode&      in_mode,
@@ -1753,7 +1770,8 @@ void OpenGL::Context::draw_elements_instanced(const OpenGL::DrawCallMode&      i
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    if (in_count < 0 || in_instancecount < 0) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return; }
+    if (in_count && in_instancecount) m_backend_gl_callbacks_ptr->draw_elements(in_mode, in_count, in_type, in_indices_ptr, 0, in_instancecount);
 }
 
 void OpenGL::Context::draw_elements_instanced_base_vertex(const OpenGL::DrawCallMode&      in_mode,
@@ -1765,7 +1783,8 @@ void OpenGL::Context::draw_elements_instanced_base_vertex(const OpenGL::DrawCall
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    if (in_count < 0 || in_instancecount < 0) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return; }
+    if (in_count && in_instancecount) m_backend_gl_callbacks_ptr->draw_elements(in_mode, in_count, in_type, in_indices_ptr, in_basevertex, in_instancecount);
 }
 
 void OpenGL::Context::draw_range_elements(const OpenGL::DrawCallMode&      in_mode,
@@ -1822,7 +1841,8 @@ void OpenGL::Context::enable_indexed(const OpenGL::Capability& in_capability,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    if (in_capability != Capability::Blend) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Enum); return; }
+    m_gl_state_manager_ptr->set_blend_enabled(in_index, true);
 }
 
 void OpenGL::Context::enable_vertex_attrib_array(const GLuint& in_index)
@@ -1868,9 +1888,15 @@ GLsync OpenGL::Context::fence_sync(const OpenGL::SyncCondition& in_condition)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
-
-    return nullptr;
+    if (in_condition != SyncCondition::Sync_GPU_Commands_Complete) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Enum);
+        return nullptr;
+    }
+    auto sync = std::make_shared<SyncObject>();
+    const auto handle = reinterpret_cast<GLsync>(m_next_sync_id++);
+    m_sync_objects.emplace(handle, sync);
+    m_backend_gl_callbacks_ptr->fence_sync(std::move(sync));
+    return handle;
 }
 
 void OpenGL::Context::finish()
@@ -2589,6 +2615,15 @@ void OpenGL::Context::get_parameter(const OpenGL::ContextProperty&    in_pname,
                                     const OpenGL::GetSetArgumentType& in_arg_type,
                                     void*                             out_arg_value_ptr) const
 {
+    if (in_pname == OpenGL::ContextProperty::Vertex_Array_Binding) {
+        const GLuint id = m_gl_state_manager_ptr->get_bound_vertex_array_object()->get_payload().id;
+        OpenGL::Converters::convert(GetSetArgumentType::Unsigned_Int, &id, 1, in_arg_type, out_arg_value_ptr);
+        return;
+    }
+    if (in_pname == OpenGL::ContextProperty::Unknown) {
+        m_gl_state_manager_ptr->set_error(OpenGL::ErrorCode::Invalid_Enum);
+        return;
+    }
     if (OpenGL::Utils::is_context_property_gl_constant(in_pname) )
     {
         vkgl_assert(m_gl_constants_ptr != nullptr);
@@ -2648,6 +2683,27 @@ void OpenGL::Context::get_parameter_indexed(const OpenGL::ContextProperty&    in
                                             const GLuint&                     in_index,
                                             void*                             out_data_ptr) const
 {
+    if (in_pname == ContextProperty::Blend || in_pname == ContextProperty::Blend_Equation_RGB ||
+        in_pname == ContextProperty::Blend_Equation_Alpha || in_pname == ContextProperty::Blend_Src_RGB ||
+        in_pname == ContextProperty::Blend_Dst_RGB || in_pname == ContextProperty::Blend_Src_Alpha ||
+        in_pname == ContextProperty::Blend_Dst_Alpha) {
+        const auto state = m_gl_state_manager_ptr->get_state();
+        if (in_index >= state->draw_buffer_blend.size()) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return; }
+        const auto& blend = state->draw_buffer_blend[in_index];
+        GLint value = 0;
+        switch (in_pname) {
+            case ContextProperty::Blend: value = blend.enabled; break;
+            case ContextProperty::Blend_Equation_RGB: value = Utils::get_gl_enum_for_blend_equation(blend.rgb); break;
+            case ContextProperty::Blend_Equation_Alpha: value = Utils::get_gl_enum_for_blend_equation(blend.alpha); break;
+            case ContextProperty::Blend_Src_RGB: value = Utils::get_gl_enum_for_blend_function(blend.src_rgb); break;
+            case ContextProperty::Blend_Dst_RGB: value = Utils::get_gl_enum_for_blend_function(blend.dst_rgb); break;
+            case ContextProperty::Blend_Src_Alpha: value = Utils::get_gl_enum_for_blend_function(blend.src_alpha); break;
+            case ContextProperty::Blend_Dst_Alpha: value = Utils::get_gl_enum_for_blend_function(blend.dst_alpha); break;
+            default: break;
+        }
+        Converters::convert(GetSetArgumentType::Int, &value, 1, in_arg_type, out_data_ptr);
+        return;
+    }
     if (OpenGL::Utils::is_context_property_gl_constant(in_pname) )
     {
         vkgl_assert(m_gl_constants_ptr != nullptr);
@@ -2669,7 +2725,6 @@ void OpenGL::Context::get_program_info_log(const GLuint&  in_program,
                                            GLsizei*       out_length_ptr,
                                            GLchar*        out_info_log_ptr) const
 {
-    uint32_t    info_log_length = 0;
     const char* info_log_ptr    = nullptr;
 
     vkgl_assert(m_gl_program_manager_ptr != nullptr);
@@ -2683,18 +2738,9 @@ void OpenGL::Context::get_program_info_log(const GLuint&  in_program,
         goto end;
     }
 
-    info_log_length = strlen(info_log_ptr) + 1; /* null terminator */
-
-    if (out_length_ptr != nullptr)
     {
-        *out_length_ptr = info_log_length;
-    }
-
-    if (out_info_log_ptr != nullptr)
-    {
-        memcpy(out_info_log_ptr,
-               info_log_ptr,
-               std::min(info_log_length, static_cast<uint32_t>(in_buf_size) ));
+        const auto written = OpenGL::InfoLog::copy(info_log_ptr, in_buf_size, out_info_log_ptr);
+        if (out_length_ptr) *out_length_ptr = written;
     }
 
 end:
@@ -2784,8 +2830,6 @@ void OpenGL::Context::get_shader_info_log(const GLuint&  in_shader,
                                           GLchar*        out_info_log_ptr) const
 {
     const char* infolog_ptr      = nullptr;
-    uint32_t    infolog_length   = 0;
-    uint32_t    n_bytes_to_write = 0;
 
     if (!m_gl_shader_manager_ptr->get_shader_infolog(in_shader,
                                                      nullptr, /* in_opt_time_marker_ptr */
@@ -2796,20 +2840,9 @@ void OpenGL::Context::get_shader_info_log(const GLuint&  in_shader,
         goto end;
     }
 
-    infolog_length   = strlen(infolog_ptr) + 1;
-    n_bytes_to_write = std::min(infolog_length, static_cast<uint32_t>(in_buf_size) );
-
-    if (inout_length_ptr != nullptr)
     {
-        *inout_length_ptr = n_bytes_to_write;
-    }
-
-    if (out_info_log_ptr != nullptr &&
-        in_buf_size      != 0)
-    {
-        memcpy(out_info_log_ptr,
-               infolog_ptr,
-               n_bytes_to_write);
+        const auto written = OpenGL::InfoLog::copy(infolog_ptr, in_buf_size, out_info_log_ptr);
+        if (inout_length_ptr) *inout_length_ptr = written;
     }
 
 end:
@@ -2878,7 +2911,21 @@ void OpenGL::Context::get_sync_property(const GLsync&                     in_syn
                                         GLsizei*                          inout_length_ptr,
                                         void*                             out_values_ptr) const
 {
-    vkgl_not_implemented();
+    auto it = m_sync_objects.find(in_sync);
+    if (it == m_sync_objects.end() || in_buf_size < 0) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value);
+        return;
+    }
+    GLint value = 0;
+    switch (in_pname) {
+        case GL_OBJECT_TYPE: value = GL_SYNC_FENCE; break;
+        case GL_SYNC_CONDITION: value = GL_SYNC_GPU_COMMANDS_COMPLETE; break;
+        case GL_SYNC_FLAGS: value = 0; break;
+        case GL_SYNC_STATUS: value = it->second->poll() == SyncObject::Result::Signaled ? GL_SIGNALED : GL_UNSIGNALED; break;
+        default: m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Enum); return;
+    }
+    if (inout_length_ptr) *inout_length_ptr = in_buf_size > 0 ? 1 : 0;
+    if (in_buf_size > 0 && out_values_ptr) *static_cast<GLint*>(out_values_ptr) = value;
 }
 
 void OpenGL::Context::get_texture_image(const OpenGL::TextureTarget& in_target,
@@ -3083,10 +3130,12 @@ void OpenGL::Context::get_vertex_attribute_property(const GLuint&               
 {
     if (in_pname == OpenGL::VertexAttributeProperty::Current_Vertex_Attribute)
     {
-        /* Generic vertex attribute support is TODO
-         *
-         * NOTE: in_src_type is relevant to this case. */
-        vkgl_not_implemented();
+        const auto state = m_gl_state_manager_ptr->get_state(OpenGL::LATEST_SNAPSHOT_AVAILABLE);
+        if (in_index >= state->vertex_constant_types.size()) {
+            m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return;
+        }
+        OpenGL::Converters::convert(state->vertex_constant_types[in_index],
+            state->vertex_constants->bytes.data() + in_index * 16, 4, in_dst_type, out_params_ptr);
     }
     else
     {
@@ -3692,9 +3741,10 @@ bool OpenGL::Context::is_enabled(const OpenGL::Capability& in_capability) const
 bool OpenGL::Context::is_enabled_indexed(const OpenGL::Capability& in_capability,
                                          const GLuint&             in_index) const
 {
-    vkgl_not_implemented();
-
-    return false;
+    if (in_capability != Capability::Blend) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Enum); return false; }
+    const auto state = m_gl_state_manager_ptr->get_state();
+    if (in_index >= state->draw_buffer_blend.size()) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return false; }
+    return state->draw_buffer_blend[in_index].enabled;
 }
 
 bool OpenGL::Context::is_framebuffer(const GLuint& in_framebuffer) const
@@ -3740,9 +3790,7 @@ bool OpenGL::Context::is_sync(const GLsync& in_sync)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
-
-    return false;
+    return m_sync_objects.find(in_sync) != m_sync_objects.end();
 }
 
 bool OpenGL::Context::is_texture(const GLuint& in_texture) const
@@ -3827,6 +3875,10 @@ void OpenGL::Context::multi_draw_arrays(const OpenGL::DrawCallMode& in_mode,
 #if true
     vkgl_assert(m_backend_gl_callbacks_ptr != nullptr);
 
+    if (in_drawcount < 0) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return; }
+    for (GLsizei i = 0; i < in_drawcount; ++i)
+        if (in_count_ptr[i] < 0) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return; }
+
     m_backend_gl_callbacks_ptr->multi_draw_arrays(in_mode,
                                                   in_first_ptr,
                                                   in_count_ptr,
@@ -3847,6 +3899,10 @@ void OpenGL::Context::multi_draw_elements(const OpenGL::DrawCallMode&      in_mo
 #if true
     vkgl_assert(m_backend_gl_callbacks_ptr != nullptr);
 
+    if (in_drawcount < 0) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return; }
+    for (GLsizei i = 0; i < in_drawcount; ++i)
+        if (in_count_ptr[i] < 0) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return; }
+
     m_backend_gl_callbacks_ptr->multi_draw_elements(in_mode,
                                                     in_count_ptr,
                                                     in_type,
@@ -3866,7 +3922,11 @@ void OpenGL::Context::multi_draw_elements_base_vertex(const OpenGL::DrawCallMode
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    if (in_drawcount < 0) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return; }
+    for (GLsizei i = 0; i < in_drawcount; ++i)
+        if (in_count_ptr[i] < 0) { m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return; }
+    m_backend_gl_callbacks_ptr->multi_draw_elements_base_vertex(in_mode, in_count_ptr, in_type,
+        in_indices_ptr, in_drawcount, in_basevertex_ptr);
 }
 
 void OpenGL::Context::present()
@@ -3939,7 +3999,7 @@ void OpenGL::Context::set_blend_equation_separate(const OpenGL::BlendEquation& i
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    m_gl_state_manager_ptr->set_blend_equations(in_modeRGB, in_modeAlpha);
 }
 
 void OpenGL::Context::set_blend_functions(const OpenGL::BlendFunction& in_src_rgba_function,
@@ -4154,7 +4214,8 @@ void OpenGL::Context::set_matrix_uniform(const GLint&    in_location,
     vkgl_assert(m_gl_state_manager_ptr   != nullptr);
     vkgl_assert(m_backend_gl_callbacks_ptr != nullptr);
     
-    auto program_id = m_gl_state_manager_ptr->get_state()->program_proxy_reference_ptr->get_payload().id;
+    const auto& program = m_gl_state_manager_ptr->get_state()->program_proxy_reference_ptr;
+    auto program_id = program ? program->get_payload().id : 0;
     
     std::vector<GLfloat> column_major;
     if (in_transpose && in_location != -1 && in_n_array_items > 0) {
@@ -4497,7 +4558,8 @@ void OpenGL::Context::set_uniform(const GLint&                      in_location,
     vkgl_assert(m_gl_state_manager_ptr   != nullptr);
     vkgl_assert(m_backend_gl_callbacks_ptr != nullptr);
     
-    auto program_id = m_gl_state_manager_ptr->get_state()->program_proxy_reference_ptr->get_payload().id;
+    const auto& program = m_gl_state_manager_ptr->get_state()->program_proxy_reference_ptr;
+    auto program_id = program ? program->get_payload().id : 0;
     
     m_backend_gl_callbacks_ptr->update_uniform_data(program_id,
     													in_location,
@@ -4580,8 +4642,33 @@ void OpenGL::Context::set_vertex_attribute(const GLuint&                     in_
                                            const void*                       in_data_ptr)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
-    vkgl_not_implemented();
+    if (in_index >= m_gl_limits_ptr->get_max_vertex_attribs() || in_n_components < 1 || in_n_components > 4) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return;
+    }
+    alignas(4) uint32_t value[4] = {};
+    if (in_dst_type == GetSetArgumentType::Float) {
+        float converted[4] = {0, 0, 0, 1};
+        for (uint32_t i = 0; i < in_n_components; ++i) {
+            double number = 0, divisor = 1;
+            switch (in_src_type) {
+                case GetSetArgumentType::Byte: number = static_cast<const int8_t*>(in_data_ptr)[i]; divisor = 127; break;
+                case GetSetArgumentType::Short: number = static_cast<const int16_t*>(in_data_ptr)[i]; divisor = 32767; break;
+                case GetSetArgumentType::Int: number = static_cast<const int32_t*>(in_data_ptr)[i]; divisor = 2147483647.; break;
+                case GetSetArgumentType::Unsigned_Byte: number = static_cast<const uint8_t*>(in_data_ptr)[i]; divisor = 255; break;
+                case GetSetArgumentType::Unsigned_Short: number = static_cast<const uint16_t*>(in_data_ptr)[i]; divisor = 65535; break;
+                case GetSetArgumentType::Unsigned_Int: number = static_cast<const uint32_t*>(in_data_ptr)[i]; divisor = 4294967295.; break;
+                case GetSetArgumentType::Float: number = static_cast<const float*>(in_data_ptr)[i]; break;
+                case GetSetArgumentType::Double: number = static_cast<const double*>(in_data_ptr)[i]; break;
+                default: m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Enum); return;
+            }
+            converted[i] = float(in_normalized ? std::max(-1., number / divisor) : number);
+        }
+        memcpy(value, converted, sizeof(value));
+    } else {
+        value[3] = 1;
+        OpenGL::Converters::convert(in_src_type, in_data_ptr, in_n_components, in_dst_type, value);
+    }
+    m_gl_state_manager_ptr->set_vertex_constant(in_index, in_dst_type, value);
 }
 
 void OpenGL::Context::set_vertex_attrib_pointer(const GLuint&                           in_index,
@@ -4957,6 +5044,10 @@ void OpenGL::Context::use_program(const GLuint& in_program)
     auto spirv_manager_ptr = m_backend_ptr->get_spirv_manager_ptr();
     vkgl_assert(spirv_manager_ptr != nullptr);
 
+    if (in_program != 0 && !m_gl_program_manager_ptr->has_object(in_program)) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value);
+        return;
+    }
     auto program_reference_ptr = m_gl_program_manager_ptr->acquire_current_latest_snapshot_reference(in_program);
     vkgl_assert(program_reference_ptr != nullptr);
     
@@ -4969,20 +5060,31 @@ void OpenGL::Context::use_program(const GLuint& in_program)
             m_gl_program_manager_ptr->get_program_post_link_data_ptr(program_reference_ptr->get_payload().id,
             																&program_reference_ptr->get_payload().time_marker,
             																&post_link_data_ptr);
-            vkgl_assert(post_link_data_ptr != nullptr);
+            if (!post_link_data_ptr) {
+                m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Operation);
+                return;
+            }
         }
         
         {
             result = spirv_manager_ptr->get_spirv_blob_id_for_program_reference(program_reference_ptr->get_payload().id,
             																program_reference_ptr->get_payload().time_marker,
             																&spirv_id);
-        	vkgl_assert(result != false);
+            bool linked = false;
+            if (result) spirv_manager_ptr->get_program_link_status(spirv_id, &linked, nullptr);
+            if (!result || !linked) {
+                m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Operation);
+                return;
+            }
     	}
     	
     	{
         	result = spirv_manager_ptr->build_uniform_resources(spirv_id,
         													post_link_data_ptr);
-        	vkgl_assert(result != false);
+            if (!result) {
+                m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Operation);
+                return;
+            }
     	}
 	}
 
@@ -5004,5 +5106,11 @@ void OpenGL::Context::wait_sync(const GLsync&   in_sync,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    if (in_timeout != GL_TIMEOUT_IGNORED) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value);
+        return;
+    }
+    if (m_sync_objects.find(in_sync) == m_sync_objects.end())
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value);
+    // All contexts currently have independent command streams; this stream is already ordered.
 }

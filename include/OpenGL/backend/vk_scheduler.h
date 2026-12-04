@@ -61,7 +61,7 @@ namespace OpenGL
         void process_multi_draw_arrays_command          (OpenGL::MultiDrawArraysCommand*         in_command_ptr);
         void process_multi_draw_elements_command        (OpenGL::MultiDrawElementsCommand*       in_command_ptr);
         void process_present_command                    (OpenGL::PresentCommand*                 in_command_ptr);
-        void process_read_pixels_command                (OpenGL::ReadPixelsCommand*              in_command_ptr);
+        void process_read_pixels_command                (std::unique_ptr<OpenGL::ReadPixelsCommand> in_command_ptr);
         void process_tex_image_1D_command               (OpenGL::TexImage1DCommand*              in_command_ptr);
         void process_tex_image_2D_command               (OpenGL::TexImage2DCommand*              in_command_ptr);
         void process_tex_image_3D_command               (OpenGL::TexImage3DCommand*              in_command_ptr);
@@ -78,6 +78,7 @@ namespace OpenGL
         const IContextObjectManagers*                            m_frontend_ptr;
         std::unique_ptr<std::thread>                             m_scheduler_thread_ptr;
         std::atomic_bool                                         m_terminating;
+        std::vector<std::shared_ptr<Anvil::Fence>> m_sync_fences;
     };
 };
 

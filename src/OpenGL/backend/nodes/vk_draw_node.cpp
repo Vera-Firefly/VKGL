@@ -66,7 +66,8 @@ OpenGL::VKFrameGraphNodeUniquePtr OpenGL::VKNodes::Draw::create(const DrawType& 
                                                                 const GLsizei&                                   in_count,
                                                                 const OpenGL::DrawCallMode&                      in_mode,
                                                                 const OpenGL::DrawCallIndexType&                 in_opt_index_data_type,
-                                                                const GLuint&                                    in_opt_index_buffer_offset)
+                                                                const GLuint&                                    in_opt_index_buffer_offset, GLsizei instances,
+                                                                std::vector<DrawGeometry::IndexedRange> ranges)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
@@ -89,11 +90,13 @@ OpenGL::VKFrameGraphNodeUniquePtr OpenGL::VKNodes::Draw::create(const DrawType& 
                         in_opt_index_data_type == OpenGL::DrawCallIndexType::Unsigned_Short);
         }
 
+        new_node_ptr->m_args.instances           = instances;
         new_node_ptr->m_args.count               = in_count;
         new_node_ptr->m_args.first               = in_first;
         new_node_ptr->m_args.index_buffer_offset = in_opt_index_buffer_offset;
         new_node_ptr->m_args.index_data_type     = in_opt_index_data_type;
         new_node_ptr->m_args.mode                = in_mode;
+        new_node_ptr->m_ranges                   = std::move(ranges);
         new_node_ptr->init_info();
     }
 
@@ -164,7 +167,8 @@ void OpenGL::VKNodes::Draw::init_info()
                                                                                            index_payload.object_creation_time,
                                                                                            index_payload.time_marker);
         const auto  index_size                         = OpenGL::Utils::get_draw_call_index_type_size_per_index(m_args.index_data_type);
-        const auto  index_buffer_binding_size          = m_args.count * index_size;
+        const auto index_buffer_binding_size = m_ranges.empty() ? m_args.count * index_size :
+            backend_index_buffer_reference_ptr->get_payload().buffer_ptr->get_create_info_ptr()->get_size();
 
         vkgl_assert(backend_index_buffer_reference_ptr != nullptr);
 
@@ -243,7 +247,8 @@ void OpenGL::VKNodes::Draw::init_info()
     
             if (swapchain_output_location != UINT32_MAX)
             {
-                const bool uses_color_reads    =  (m_frontend_context_state_ptr->is_blend_enabled              ||
+                const bool uses_color_reads    =  (std::any_of(m_frontend_context_state_ptr->draw_buffer_blend.begin(),
+                                                    m_frontend_context_state_ptr->draw_buffer_blend.end(), [](const DrawBufferBlendState& b) { return b.enabled; }) ||
                                                    m_frontend_context_state_ptr->is_color_logic_op_enabled);
                 const bool uses_color_writes   = ((m_frontend_context_state_ptr->color_writemask_for_draw_buffers) != 0);
                 const bool uses_depth_reads    =  (m_frontend_context_state_ptr->is_depth_test_enabled);
@@ -287,7 +292,8 @@ void OpenGL::VKNodes::Draw::init_info()
         }
         else
         {
-                const bool uses_color_reads    =  (m_frontend_context_state_ptr->is_blend_enabled              ||
+                const bool uses_color_reads    =  (std::any_of(m_frontend_context_state_ptr->draw_buffer_blend.begin(),
+                                                    m_frontend_context_state_ptr->draw_buffer_blend.end(), [](const DrawBufferBlendState& b) { return b.enabled; }) ||
                                                    m_frontend_context_state_ptr->is_color_logic_op_enabled);
                 const bool uses_color_writes   = ((m_frontend_context_state_ptr->color_writemask_for_draw_buffers) != 0);
                 const bool uses_depth_reads    =  (m_frontend_context_state_ptr->is_depth_test_enabled);
@@ -321,6 +327,7 @@ void OpenGL::VKNodes::Draw::init_info()
                             ++n_draw_buffer)
                 {
                     const auto& current_draw_buffer = fb_state_ptr->draw_buffer_per_color_output.at(n_draw_buffer);
+                    if (current_draw_buffer == OpenGL::DrawBuffer::None) continue;
                     uint32_t n_attachment				= (static_cast<uint32_t>(current_draw_buffer) - static_cast<uint32_t>(OpenGL::DrawBuffer::Color_Attachment0) );
                     if (n_attachment >= fb_state_ptr->color_attachments.size() )
                     {
@@ -697,11 +704,11 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
             		    																									sampler_ptr) );
         		    	}
         		    	
-            			descriptor_set_group_ptr->set_binding_array_items(0, /* in_n_set */
+                        if (!descriptor_set_group_ptr->set_binding_array_items(0, /* in_n_set */
                         												n_binding,
                         												Anvil::BindingElementArrayRange(0,
                         																			sampler_binding_items.size() ),
-                        												sampler_binding_items.data() );
+                                                                        sampler_binding_items.data() )) return;
             			
             			sampler_binding_items.clear();
             		}
@@ -712,15 +719,15 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
                         if (!snapshot || !snapshot->buffer) return;
                         items.emplace_back(snapshot->buffer.get(), snapshot->offset, snapshot->bytes.size());
                     }
-                    descriptor_set_group_ptr->set_binding_array_items(0, n_binding,
-                        Anvil::BindingElementArrayRange(0, items.size()), items.data());
+                    if (!descriptor_set_group_ptr->set_binding_array_items(0, n_binding,
+                        Anvil::BindingElementArrayRange(0, items.size()), items.data())) return;
                 }
     		}
     		
             }
     		m_descriptor_set_ptrs.push_back(descriptor_set_group_ptr->get_descriptor_set(0) );
     		
-    		m_descriptor_set_ptrs.at(0)->update();
+            if (!m_descriptor_set_ptrs.at(0) || !m_descriptor_set_ptrs.at(0)->update()) return;
     }
     m_resources_valid = true;
 }
@@ -773,23 +780,8 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
 
     {
         float      bound_dynamic_blend_color_state[4];
-        const bool needs_blend_constants              = (m_frontend_context_state_ptr->is_blend_enabled)                                                        &&
-                                                        (m_frontend_context_state_ptr->blend_func_dst_alpha == OpenGL::BlendFunction::Constant_Alpha           ||
-                                                         m_frontend_context_state_ptr->blend_func_dst_alpha == OpenGL::BlendFunction::Constant_Color           ||
-                                                         m_frontend_context_state_ptr->blend_func_dst_alpha == OpenGL::BlendFunction::One_Minus_Constant_Alpha ||
-                                                         m_frontend_context_state_ptr->blend_func_dst_alpha == OpenGL::BlendFunction::One_Minus_Constant_Color ||
-                                                         m_frontend_context_state_ptr->blend_func_dst_rgb   == OpenGL::BlendFunction::Constant_Alpha           ||
-                                                         m_frontend_context_state_ptr->blend_func_dst_rgb   == OpenGL::BlendFunction::Constant_Color           ||
-                                                         m_frontend_context_state_ptr->blend_func_dst_rgb   == OpenGL::BlendFunction::One_Minus_Constant_Alpha ||
-                                                         m_frontend_context_state_ptr->blend_func_dst_rgb   == OpenGL::BlendFunction::One_Minus_Constant_Color ||
-                                                         m_frontend_context_state_ptr->blend_func_src_alpha == OpenGL::BlendFunction::Constant_Alpha           ||
-                                                         m_frontend_context_state_ptr->blend_func_src_alpha == OpenGL::BlendFunction::Constant_Color           ||
-                                                         m_frontend_context_state_ptr->blend_func_src_alpha == OpenGL::BlendFunction::One_Minus_Constant_Alpha ||
-                                                         m_frontend_context_state_ptr->blend_func_src_alpha == OpenGL::BlendFunction::One_Minus_Constant_Color ||
-                                                         m_frontend_context_state_ptr->blend_func_src_rgb   == OpenGL::BlendFunction::Constant_Alpha           ||
-                                                         m_frontend_context_state_ptr->blend_func_src_rgb   == OpenGL::BlendFunction::Constant_Color           ||
-                                                         m_frontend_context_state_ptr->blend_func_src_rgb   == OpenGL::BlendFunction::One_Minus_Constant_Alpha ||
-                                                         m_frontend_context_state_ptr->blend_func_src_rgb   == OpenGL::BlendFunction::One_Minus_Constant_Color);
+        const bool needs_blend_constants = std::any_of(m_frontend_context_state_ptr->draw_buffer_blend.begin(),
+            m_frontend_context_state_ptr->draw_buffer_blend.end(), [](const DrawBufferBlendState& blend) { return blend.enabled; });
 
         if (needs_blend_constants                                                                            &&
             (!in_graph_callback_ptr->get_bound_dynamic_blend_color_state(bound_dynamic_blend_color_state)    ||
@@ -1036,7 +1028,16 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
             const auto&                        current_active_attribute_location = current_active_attribute.location;
             const auto&                        vaa_props                        = vao_state_ptr->vertex_attribute_arrays.at(current_active_attribute_location);
 
-            if (!vaa_props.enabled                        ||
+            if (!vaa_props.enabled) {
+                const auto& constants = m_frontend_context_state_ptr->vertex_constants;
+                if (!constants || !constants->buffer) continue;
+                buffer_ptrs[current_active_attribute_location] = constants->buffer.get();
+                buffer_offsets[current_active_attribute_location] = constants->offset + current_active_attribute_location * 16;
+                in_cmd_buffer_ptr->record_bind_vertex_buffers(current_active_attribute_location, 1,
+                    &buffer_ptrs[current_active_attribute_location], &buffer_offsets[current_active_attribute_location]);
+                continue;
+            }
+            if (
                  vaa_props.buffer_binding_ptr == nullptr)
             {
                 continue;
@@ -1083,10 +1084,16 @@ vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
     {
         case DrawType::Indexed:
         {vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
+            if (!m_ranges.empty()) {
+                const auto index_size = OpenGL::Utils::get_draw_call_index_type_size_per_index(m_args.index_data_type);
+                for (const auto& range : m_ranges)
+                    in_cmd_buffer_ptr->record_draw_indexed(range.count, 1, range.offset / index_size, range.base_vertex, 0);
+                break;
+            }
             in_cmd_buffer_ptr->record_draw_indexed(m_args.count,
-                                                   1,  /* in_instance_count */
+                                                   m_args.instances,
                                                    0,  /* in_first_index    */
-                                                   0,  /* in_vertex_offset  */
+                                                   m_args.first,
                                                    0); /* in_first_instance */vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
 
             break;
