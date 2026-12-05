@@ -508,7 +508,7 @@ namespace OpenGL
         /* Only callable from within Node::record_commands(), if @param inside_renderpass is true. */
         virtual Anvil::PipelineID get_pipeline_id(const OpenGL::DrawCallMode& in_draw_call_mode) = 0;
 
-        virtual Anvil::DescriptorSetGroupUniquePtr allocate_descriptor_set_group(const Anvil::DescriptorSetGroup* in_template) = 0;
+        virtual std::shared_ptr<Anvil::DescriptorSetGroup> allocate_descriptor_set_group(const Anvil::DescriptorSetGroup* in_template) = 0;
 
         //< Provides a list of wait semaphores the node must wait on before proceeding with work.
         //<

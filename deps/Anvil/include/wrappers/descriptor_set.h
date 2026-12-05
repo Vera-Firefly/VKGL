@@ -695,7 +695,7 @@ namespace Anvil
                 {
                     m_dirty = true;
 
-                    binding_item_ptrs[current_element_index].reset(
+                    if (!binding_item_ptrs[current_element_index]) binding_item_ptrs[current_element_index].reset(
                         new Anvil::DescriptorSet::BindingItem()
                     );
 
@@ -782,6 +782,7 @@ namespace Anvil
          *  @return true if the function executed successfully, false otherwise.
          **/
         bool update(const DescriptorSetUpdateMethod& in_update_method = Anvil::DescriptorSetUpdateMethod::CORE) const;
+        void clear_binding_items();
 
     private:
         /* Private type declarations */

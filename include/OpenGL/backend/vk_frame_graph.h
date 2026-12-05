@@ -454,7 +454,7 @@ namespace OpenGL
                                             std::vector<GroupNodeUniquePtr>*                                                                  out_group_nodes_ptr,
                                             std::unordered_map<const GroupNode*, std::vector<GroupNodeToGroupNodeSquashedConnection> >*       out_src_dst_group_node_connections_ptr);
         bool execute_cpu_prepass           (const std::vector<VKFrameGraphNodeUniquePtr>&                                                     in_node_ptrs);
-        Anvil::DescriptorSetGroupUniquePtr allocate_descriptor_set_group(const Anvil::DescriptorSetGroup* in_template) override;
+        std::shared_ptr<Anvil::DescriptorSetGroup> allocate_descriptor_set_group(const Anvil::DescriptorSetGroup* in_template) override;
         bool inject_swapchain_acquire_nodes(std::vector<VKFrameGraphNodeUniquePtr>&                                                           inout_node_ptrs);
         bool record_command_buffers        (const std::vector<GroupNodeUniquePtr>&                                                            in_group_nodes_ptr,
                                             const std::unordered_map<const GroupNode*, std::vector<GroupNodeToGroupNodeSquashedConnection> >& in_src_dst_group_node_connections,
@@ -484,6 +484,7 @@ namespace OpenGL
         uint64_t m_profile_execution_count = 0;
         uint32_t m_profile_submit_count = 0;
         uint32_t m_profile_pool_count = 0;
+        uint32_t m_profile_descriptor_group_count = 0;
         Anvil::Queue* m_present_queue_ptr = nullptr;
         void set_present_queue(Anvil::Queue* in_queue) override { m_present_queue_ptr = in_queue; }
 
@@ -521,7 +522,12 @@ namespace OpenGL
             uint32_t remaining = 0;
             uint32_t capacity = 128;
         };
-        std::unordered_map<const Anvil::DescriptorSetGroup*, DescriptorPoolChunk> m_descriptor_pool_chunks;
+        std::map<std::vector<uint64_t>, std::vector<DescriptorPoolChunk>> m_descriptor_pool_chunks;
+        struct DescriptorGroupCache {
+            std::vector<std::shared_ptr<Anvil::DescriptorSetGroup>> groups;
+            size_t next = 0;
+        };
+        std::map<std::vector<uintptr_t>, DescriptorGroupCache> m_descriptor_set_groups;
 
         std::mutex m_execute_mutex;
         std::mutex m_general_mutex;

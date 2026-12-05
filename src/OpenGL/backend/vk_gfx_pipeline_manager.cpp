@@ -96,8 +96,8 @@ OpenGL::VKGFXPipelineManager::GLState::GLState()
 
 OpenGL::VKGFXPipelineManager::GLState::GLState(const OpenGL::ContextState*                    in_context_state_ptr,
                                                const OpenGL::GLContextStateBindingReferences* in_context_state_binding_refs_ptr)
-    :program_reference_payload(in_context_state_binding_refs_ptr->program_reference_ptr->get_payload() ),
-     vao_reference_payload    (in_context_state_binding_refs_ptr->vao_reference_ptr->get_payload    () ),
+    :program_reference_payload(in_context_state_binding_refs_ptr->program_payload),
+     vao_reference_payload    (in_context_state_binding_refs_ptr->vao_payload),
 
      is_blend_enabled                    (in_context_state_ptr->is_blend_enabled),
      draw_buffer_blend                   (in_context_state_ptr->draw_buffer_blend),
@@ -679,7 +679,10 @@ uint32_t OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_tightly_packed_stri
 
 std::string OpenGL::VKGFXPipelineManager::GLState::get_key(const OpenGL::GLVAOManager* vao_manager) const
 {
+    const OpenGL::VertexArrayObjectState* vao = nullptr;
+    vao_manager->get_vao_state_ptr(vao_reference_payload.id, &vao_reference_payload.time_marker, &vao);
     std::string key;
+    key.reserve(512 + user_clip_planes_enabled.size() + vao->vertex_attribute_arrays.size() * 24);
     auto append = [&key](const auto& value) { key.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
     append(is_blend_enabled);
     for (const auto& blend : draw_buffer_blend) {
@@ -744,8 +747,6 @@ std::string OpenGL::VKGFXPipelineManager::GLState::get_key(const OpenGL::GLVAOMa
     append(program_reference_payload.id);
     append(program_reference_payload.object_creation_time.time_since_epoch().count());
     append(program_reference_payload.time_marker.time_since_epoch().count());
-    const OpenGL::VertexArrayObjectState* vao = nullptr;
-    vao_manager->get_vao_state_ptr(vao_reference_payload.id, &vao_reference_payload.time_marker, &vao);
     size_t constant_index = 0;
     for (const auto& attribute : vao->vertex_attribute_arrays) {
         append(attribute.enabled);

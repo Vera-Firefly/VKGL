@@ -135,13 +135,14 @@ namespace OpenGL
             const OpenGL::ContextState*                      m_frontend_context_state_ptr;
             OpenGL::GLContextStateReferenceUniquePtr         m_frontend_context_state_reference_ptr;
             VKFrameGraphNodeInfoUniquePtr                    m_info_ptr;
-            Anvil::DescriptorSetGroupUniquePtr               m_descriptor_set_group_ptr;
+            std::shared_ptr<Anvil::DescriptorSetGroup>        m_descriptor_set_group_ptr;
             const DrawType                                   m_type;
             bool                                             m_resources_valid = false;
             std::vector<DrawGeometry::IndexedRange> m_ranges;
 
             OpenGL::VKBufferReferenceUniquePtr              m_index_buffer_reference_ptr;
             std::vector<OpenGL::VKBufferReferenceUniquePtr> m_owned_buffer_reference_ptrs;
+            std::vector<OpenGL::VKBufferReference*> m_vertex_buffer_reference_ptrs;
             std::vector<OpenGL::VKImageReferenceUniquePtr> m_backend_image_reference_ptrs;
             std::vector<Anvil::DescriptorSet*> 					m_descriptor_set_ptrs;
 

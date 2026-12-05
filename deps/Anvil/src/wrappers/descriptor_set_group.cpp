@@ -135,6 +135,10 @@ Anvil::DescriptorSetGroup::DescriptorSetGroup(const DescriptorSetGroup* in_paren
     }
 
     m_n_unique_dses = in_parent_dsg_ptr->m_n_unique_dses;
+    // Cloned groups own layout references and can outlive the template.
+    m_parent_dsg_ptr = nullptr;
+    for (const auto& set : m_descriptor_sets)
+        m_ds_create_info_ptrs.push_back(set.second->layout_ptr ? set.second->layout_ptr->get_create_info() : nullptr);
 
     /* Register the object */
     Anvil::ObjectTracker::get()->register_object(Anvil::ObjectType::ANVIL_DESCRIPTOR_SET_GROUP,
@@ -441,6 +445,12 @@ Anvil::DescriptorSetGroupUniquePtr Anvil::DescriptorSetGroup::create(const Anvil
     }
 
     return result_ptr;
+}
+
+void Anvil::DescriptorSetGroup::clear_binding_items()
+{
+    for (auto& set : m_descriptor_sets)
+        if (set.second->descriptor_set_ptr) set.second->descriptor_set_ptr->clear_binding_items();
 }
 
 /* Please see header for specification */

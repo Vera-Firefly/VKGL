@@ -17,9 +17,6 @@ OpenGL::GLContextStateBindingReferencesUniquePtr OpenGL::VKUtils::create_gl_cont
     
     OpenGL::GLContextStateBindingReferencesUniquePtr result_ptr          = OpenGL::GLContextStateBindingReferencesUniquePtr (nullptr,
                                                                                                                              std::default_delete<OpenGL::GLContextStateBindingReferences>() );
-    auto                                             framebuffer_manager_ptr = in_frontend_managers_ptr->get_framebuffer_manager_ptr();
-    auto                                             renderbuffer_manager_ptr = in_frontend_managers_ptr->get_renderbuffer_manager_ptr();
-    auto                                             program_manager_ptr = in_frontend_managers_ptr->get_program_manager_ptr();
     auto                                             state_manager_ptr   = in_frontend_managers_ptr->get_state_manager_ptr  ();
     const auto                                       state_ptr           = state_manager_ptr->get_state                     (in_context_state_reference_ptr->get_payload().time_marker);
     auto                                             vao_manager_ptr     = in_frontend_managers_ptr->get_vao_manager_ptr    ();
@@ -35,26 +32,35 @@ OpenGL::GLContextStateBindingReferencesUniquePtr OpenGL::VKUtils::create_gl_cont
         vkgl_assert(state_ptr->program_proxy_reference_ptr 		!= nullptr);
         vkgl_assert(state_ptr->vao_proxy_reference_ptr 			!= nullptr);
         
-        auto program_reference_ptr = program_manager_ptr->acquire_current_latest_snapshot_reference(state_ptr->program_proxy_reference_ptr->get_payload().id);
-        auto vao_reference_ptr     = vao_manager_ptr->acquire_current_latest_snapshot_reference    (state_ptr->vao_proxy_reference_ptr->get_payload().id);
-
-        vkgl_assert(program_reference_ptr 			!= nullptr);
-        vkgl_assert(vao_reference_ptr     			!= nullptr);
-
         result_ptr.reset(
-            new OpenGL::GLContextStateBindingReferences(std::move(program_reference_ptr),
-                                                        std::move(vao_reference_ptr) )
+            new OpenGL::GLContextStateBindingReferences(state_ptr->program_proxy_reference_ptr->get_payload(),
+                                                       state_ptr->vao_proxy_reference_ptr->get_payload())
         );
         vkgl_assert(result_ptr != nullptr);
         const OpenGL::VertexArrayObjectState* vao_state = nullptr;
-        const auto& vao_payload = result_ptr->vao_reference_ptr->get_payload();
+        const auto& vao_payload = result_ptr->vao_payload;
         vao_manager_ptr->get_vao_state_ptr(vao_payload.id, &vao_payload.time_marker, &vao_state);
         auto buffer_manager = in_frontend_managers_ptr->get_buffer_manager_ptr();
         result_ptr->vertex_buffer_references.resize(vao_state->vertex_attribute_arrays.size());
+        result_ptr->owned_vertex_buffer_references.reserve(vao_state->vertex_attribute_arrays.size());
         for (size_t i = 0; i < vao_state->vertex_attribute_arrays.size(); ++i) {
             const auto& attribute = vao_state->vertex_attribute_arrays[i];
-            if (attribute.enabled && attribute.buffer_binding_ptr)
-                result_ptr->vertex_buffer_references[i] = buffer_manager->acquire_current_latest_snapshot_reference(attribute.buffer_binding_ptr->get_payload().id);
+            if (attribute.enabled && attribute.buffer_binding_ptr) {
+                const auto buffer_id = attribute.buffer_binding_ptr->get_payload().id;
+                OpenGL::GLBufferReference* reference = nullptr;
+                for (const auto& captured : result_ptr->owned_vertex_buffer_references) {
+                    if (captured->get_payload().id == buffer_id) {
+                        reference = captured.get();
+                        break;
+                    }
+                }
+                if (reference == nullptr) {
+                    auto captured = buffer_manager->acquire_current_latest_snapshot_reference(buffer_id);
+                    reference = captured.get();
+                    result_ptr->owned_vertex_buffer_references.push_back(std::move(captured));
+                }
+                result_ptr->vertex_buffer_references[i] = reference;
+            }
         }
         if (vao_state->element_array_buffer_binding_ptr)
             result_ptr->index_buffer_reference = buffer_manager->acquire_current_latest_snapshot_reference(vao_state->element_array_buffer_binding_ptr->get_payload().id);

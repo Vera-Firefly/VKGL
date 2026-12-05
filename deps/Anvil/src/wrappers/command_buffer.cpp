@@ -1386,14 +1386,17 @@ bool Anvil::CommandBufferBase::record_bind_descriptor_sets(Anvil::PipelineBindPo
                                                            const uint32_t*                    in_dynamic_offset_ptrs)
 {
     /* Note: Command supported inside and outside the renderpass. */
-    auto dss_vk = std::vector<VkDescriptorSet>(in_set_count);
+    VkDescriptorSet inline_sets[8];
+    std::vector<VkDescriptorSet> overflow_sets;
+    if (in_set_count > 8) overflow_sets.resize(in_set_count);
+    auto* dss_vk = in_set_count > 8 ? overflow_sets.data() : inline_sets;
     bool result = false;
 
     for (uint32_t n_set = 0;
                   n_set < in_set_count;
                 ++n_set)
     {
-        dss_vk.at(n_set) = in_descriptor_set_ptrs[n_set]->get_descriptor_set_vk();
+        dss_vk[n_set] = in_descriptor_set_ptrs[n_set]->get_descriptor_set_vk();
     }
 
     if (!m_recording_in_progress)
@@ -1426,7 +1429,7 @@ bool Anvil::CommandBufferBase::record_bind_descriptor_sets(Anvil::PipelineBindPo
                                                in_layout_ptr->get_pipeline_layout(),
                                                in_first_set,
                                                in_set_count,
-                                               (in_set_count > 0) ? &dss_vk.at(0) : nullptr,
+                                               (in_set_count > 0) ? dss_vk : nullptr,
                                                in_dynamic_offset_count,
                                                in_dynamic_offset_ptrs);
     }
@@ -1605,7 +1608,10 @@ bool Anvil::CommandBufferBase::record_bind_vertex_buffers(uint32_t            in
                                                           const VkDeviceSize* in_offset_ptrs)
 {
     /* Note: Command supported inside and outside the renderpass. */
-    auto buffers = std::vector<VkBuffer>(in_binding_count);
+    VkBuffer inline_buffers[16];
+    std::vector<VkBuffer> overflow_buffers;
+    if (in_binding_count > 16) overflow_buffers.resize(in_binding_count);
+    auto* buffers = in_binding_count > 16 ? overflow_buffers.data() : inline_buffers;
     bool result  = false;
 
     if (!m_recording_in_progress)
@@ -1631,7 +1637,7 @@ bool Anvil::CommandBufferBase::record_bind_vertex_buffers(uint32_t            in
                   n_binding < in_binding_count;
                 ++n_binding)
     {
-        buffers.at(n_binding) = in_buffer_ptrs[n_binding]->get_buffer();
+        buffers[n_binding] = in_buffer_ptrs[n_binding]->get_buffer();
     }
 
     m_parent_command_pool_ptr->lock();
@@ -1640,7 +1646,7 @@ bool Anvil::CommandBufferBase::record_bind_vertex_buffers(uint32_t            in
         Anvil::Vulkan::vkCmdBindVertexBuffers(m_command_buffer,
                                               in_start_binding,
                                               in_binding_count,
-                                              (in_binding_count > 0) ? &buffers.at(0) : nullptr,
+                                              (in_binding_count > 0) ? buffers : nullptr,
                                               in_offset_ptrs);
     }
     unlock();

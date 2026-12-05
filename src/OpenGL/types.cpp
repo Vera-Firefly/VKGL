@@ -235,7 +235,6 @@ OpenGL::UniformResource::SamplerInfo::SamplerInfo()
 
 OpenGL::UniformResource::SamplerInfo::~SamplerInfo()
 {
-	gl_texture_reference_ptr.reset();
 	vk_image_reference_ptr.reset();
 }
 
@@ -245,10 +244,6 @@ OpenGL::UniformResource::SamplerInfo::SamplerInfo(const SamplerInfo& in_sampler_
 	image_view_ptr = in_sampler_info.image_view_ptr;
 	sampler_ptr 	= in_sampler_info.sampler_ptr;
 	
-	if (in_sampler_info.gl_texture_reference_ptr != nullptr)
-	{
-		gl_texture_reference_ptr = in_sampler_info.gl_texture_reference_ptr->clone();
-	}
 	if (in_sampler_info.vk_image_reference_ptr != nullptr)
 	{
 		vk_image_reference_ptr = in_sampler_info.vk_image_reference_ptr->clone();
@@ -394,7 +389,7 @@ OpenGL::ContextState::ContextState(IContextObjectManagers* in_frontend_object_ma
 
     for (const auto& current_nonindexed_target : g_nonindexed_buffer_targets)
     {
-        nonindexed_buffer_proxy_binding_ptrs[current_nonindexed_target] = in_frontend_object_managers_ptr->get_buffer_manager_ptr()->get_default_object_reference();
+        nonindexed_buffer_proxy_binding_ptrs[static_cast<size_t>(current_nonindexed_target)] = in_frontend_object_managers_ptr->get_buffer_manager_ptr()->get_default_object_reference();
     }
 
     /* Set up default bindings */
@@ -420,8 +415,7 @@ OpenGL::ContextState::~ContextState()
     vao_proxy_reference_ptr.reset             ();
 
     indexed_buffer_proxy_binding_ptrs.clear   ();
-    nonindexed_buffer_proxy_binding_ptrs.clear();
-    texture_unit_to_state_ptr_map.clear ();
+    for (auto& binding : nonindexed_buffer_proxy_binding_ptrs) binding.reset();
 }
 
 OpenGL::ContextState& OpenGL::ContextState::operator=(const OpenGL::ContextState& in_context_state)
@@ -435,30 +429,26 @@ OpenGL::ContextState& OpenGL::ContextState::copy_from(const ContextState& in_con
     if (this == &in_context_state) return *this;
     vertex_constants = in_context_state.vertex_constants;
     vertex_constant_types = in_context_state.vertex_constant_types;
-    auto copy_reference = [resolve](const auto& reference, auto* manager) {
+    auto copy_reference = [resolve](const auto& reference, auto* manager, bool immutable_default = false) {
         using Pointer = typename std::decay<decltype(reference)>::type;
         if (!reference) return Pointer(nullptr, std::default_delete<typename Pointer::element_type>());
+        if (resolve && immutable_default && reference->get_payload().id == 0)
+            return manager->get_default_object_reference();
         return resolve ? manager->acquire_current_latest_snapshot_reference(reference->get_payload().id) : reference->clone();
     };
     draw_framebuffer_proxy_reference_ptr = copy_reference(in_context_state.draw_framebuffer_proxy_reference_ptr, managers ? managers->get_framebuffer_manager_ptr() : nullptr);
     read_framebuffer_proxy_reference_ptr = copy_reference(in_context_state.read_framebuffer_proxy_reference_ptr, managers ? managers->get_framebuffer_manager_ptr() : nullptr);
-    renderbuffer_proxy_reference_ptr = copy_reference(in_context_state.renderbuffer_proxy_reference_ptr, managers ? managers->get_renderbuffer_manager_ptr() : nullptr);
+    renderbuffer_proxy_reference_ptr = copy_reference(in_context_state.renderbuffer_proxy_reference_ptr, managers ? managers->get_renderbuffer_manager_ptr() : nullptr, true);
     program_proxy_reference_ptr = copy_reference(in_context_state.program_proxy_reference_ptr, managers ? managers->get_program_manager_ptr() : nullptr);
     vao_proxy_reference_ptr = copy_reference(in_context_state.vao_proxy_reference_ptr, managers ? managers->get_vao_manager_ptr() : nullptr);
-    nonindexed_buffer_proxy_binding_ptrs.clear();
-    for (const auto& binding : in_context_state.nonindexed_buffer_proxy_binding_ptrs)
-        nonindexed_buffer_proxy_binding_ptrs[binding.first] = copy_reference(binding.second, managers ? managers->get_buffer_manager_ptr() : nullptr);
+    for (size_t i = 0; i < nonindexed_buffer_proxy_binding_ptrs.size(); ++i)
+        nonindexed_buffer_proxy_binding_ptrs[i] = copy_reference(in_context_state.nonindexed_buffer_proxy_binding_ptrs[i], managers ? managers->get_buffer_manager_ptr() : nullptr, true);
     indexed_buffer_proxy_binding_ptrs.clear();
     for (const auto& binding : in_context_state.indexed_buffer_proxy_binding_ptrs) {
         auto& destination = indexed_buffer_proxy_binding_ptrs[binding.first];
         destination.start_offset = binding.second.start_offset;
         destination.size = binding.second.size;
-        destination.reference_ptr = copy_reference(binding.second.reference_ptr, managers ? managers->get_buffer_manager_ptr() : nullptr);
-    }
-    texture_unit_to_state_ptr_map.clear();
-    for (const auto& item : in_context_state.texture_unit_to_state_ptr_map) {
-        auto& destination = texture_unit_to_state_ptr_map[item.first];
-        destination.reset(new OpenGL::TextureUnitState(*item.second));
+        destination.reference_ptr = copy_reference(binding.second.reference_ptr, managers ? managers->get_buffer_manager_ptr() : nullptr, true);
     }
 
     /* Arrays.. */

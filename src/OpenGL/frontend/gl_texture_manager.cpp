@@ -6,6 +6,7 @@
 #include "OpenGL/frontend/gl_texture_manager.h"
 #include "OpenGL/converters.h"
 #include "OpenGL/utils_enum.h"
+#include <type_traits>
 
 OpenGL::GLTextureManager::Texture::Texture()
 {
@@ -447,7 +448,6 @@ void OpenGL::GLTextureManager::set_texture_parameter(const GLuint&              
     vkgl_assert(m_property_to_base_type.find(in_property) != m_property_to_base_type.end() );
 
     {
-        bool                         is_redundant_call         (false);
         std::unique_lock<std::mutex> lock                      (m_mutex);
         const auto                   property_type_map_iterator(m_property_to_base_type.find(in_property) );
         auto                         texture_props_ptr         (get_texture_ptr(in_id,
@@ -464,78 +464,59 @@ void OpenGL::GLTextureManager::set_texture_parameter(const GLuint&              
         vkgl_assert(texture_props_ptr->state_ptr                                                                 != nullptr);
         vkgl_assert(property_type_map_iterator                                                                   != m_property_to_base_type.end() );
 
-        /* Determine redundancy status of this call */
-
-        if (in_arg_type == property_type_map_iterator->second)
-        {
-            switch (in_property)
+        auto update = [&](auto& current_value) {
+            using Value = typename std::decay<decltype(current_value)>::type;
+            Value value = current_value;
+            if (in_arg_type == property_type_map_iterator->second)
             {
-                case OpenGL::TextureProperty::Depth_Stencil_Texture_Mode: is_redundant_call = (*reinterpret_cast<const OpenGL::DepthStencilTextureMode*>(in_arg_value_ptr) == texture_props_ptr->state_ptr->depth_stencil_texture_mode); break;
-                case OpenGL::TextureProperty::Texture_Base_Level:         is_redundant_call = (*reinterpret_cast<const int32_t*>                        (in_arg_value_ptr) == texture_props_ptr->state_ptr->base_level);                 break;
-                case OpenGL::TextureProperty::Texture_Compare_Func:       is_redundant_call = (*reinterpret_cast<const OpenGL::TextureCompareFunction*> (in_arg_value_ptr) == texture_props_ptr->state_ptr->compare_function);           break;
-                case OpenGL::TextureProperty::Texture_Compare_Mode:       is_redundant_call = (*reinterpret_cast<const OpenGL::TextureCompareMode*>     (in_arg_value_ptr) == texture_props_ptr->state_ptr->compare_mode);               break;
-                case OpenGL::TextureProperty::Texture_Mag_Filter:         is_redundant_call = (*reinterpret_cast<const OpenGL::TextureMagFilter*>       (in_arg_value_ptr) == texture_props_ptr->state_ptr->mag_filter);                 break;
-                case OpenGL::TextureProperty::Texture_Max_Level:          is_redundant_call = (*reinterpret_cast<const int32_t*>                        (in_arg_value_ptr) == texture_props_ptr->state_ptr->max_level);                  break;
-                case OpenGL::TextureProperty::Texture_Min_Filter:         is_redundant_call = (*reinterpret_cast<const OpenGL::TextureMinFilter*>       (in_arg_value_ptr) == texture_props_ptr->state_ptr->min_filter);                 break;
-                case OpenGL::TextureProperty::Texture_Swizzle_A:          is_redundant_call = (*reinterpret_cast<const OpenGL::TextureSwizzle*>         (in_arg_value_ptr) == texture_props_ptr->state_ptr->swizzle_a);                  break;
-                case OpenGL::TextureProperty::Texture_Swizzle_B:          is_redundant_call = (*reinterpret_cast<const OpenGL::TextureSwizzle*>         (in_arg_value_ptr) == texture_props_ptr->state_ptr->swizzle_b);                  break;
-                case OpenGL::TextureProperty::Texture_Swizzle_G:          is_redundant_call = (*reinterpret_cast<const OpenGL::TextureSwizzle*>         (in_arg_value_ptr) == texture_props_ptr->state_ptr->swizzle_g);                  break;
-                case OpenGL::TextureProperty::Texture_Swizzle_R:          is_redundant_call = (*reinterpret_cast<const OpenGL::TextureSwizzle*>         (in_arg_value_ptr) == texture_props_ptr->state_ptr->swizzle_r);                  break;
-                case OpenGL::TextureProperty::Texture_Wrap_R:             is_redundant_call = (*reinterpret_cast<const OpenGL::TextureWrapMode*>        (in_arg_value_ptr) == texture_props_ptr->state_ptr->wrap_r);                     break;
-                case OpenGL::TextureProperty::Texture_Wrap_S:             is_redundant_call = (*reinterpret_cast<const OpenGL::TextureWrapMode*>        (in_arg_value_ptr) == texture_props_ptr->state_ptr->wrap_s);                     break;
-                case OpenGL::TextureProperty::Texture_Wrap_T:             is_redundant_call = (*reinterpret_cast<const OpenGL::TextureWrapMode*>        (in_arg_value_ptr) == texture_props_ptr->state_ptr->wrap_t);                     break;
-
-                case OpenGL::TextureProperty::Texture_Lod_Bias:           is_redundant_call = fabs(*reinterpret_cast<const float*>(in_arg_value_ptr) - texture_props_ptr->state_ptr->lod_bias) < 1e-5f; break;
-                case OpenGL::TextureProperty::Texture_Max_Lod:            is_redundant_call = fabs(*reinterpret_cast<const float*>(in_arg_value_ptr) - texture_props_ptr->state_ptr->max_lod)  < 1e-5f; break;
-                case OpenGL::TextureProperty::Texture_Min_Lod:            is_redundant_call = fabs(*reinterpret_cast<const float*>(in_arg_value_ptr) - texture_props_ptr->state_ptr->min_lod)  < 1e-5f; break;
-
-                default:
+                value = *static_cast<const Value*>(in_arg_value_ptr);
+            }
+            else
+            {
+                if constexpr (std::is_enum<Value>::value)
                 {
-                    vkgl_assert_fail();
+                    int32_t enum_value = 0;
+                    OpenGL::Converters::convert(in_arg_type, in_arg_value_ptr, 1,
+                                                OpenGL::GetSetArgumentType::Int, &enum_value);
+                    OpenGL::Converters::convert(OpenGL::GetSetArgumentType::Int, &enum_value, 1,
+                                                property_type_map_iterator->second, &value);
+                }
+                else
+                {
+                    OpenGL::Converters::convert(in_arg_type, in_arg_value_ptr, 1,
+                                                property_type_map_iterator->second, &value);
                 }
             }
-        }
-        else
+            if (value == current_value) return false;
+            current_value = value;
+            return true;
+        };
+
+        bool changed = false;
+        switch (in_property)
         {
-            /* Types differ.. Take the slow path in order to avoid performing the data type conversion */
+            case OpenGL::TextureProperty::Depth_Stencil_Texture_Mode: changed = update(texture_props_ptr->state_ptr->depth_stencil_texture_mode); break;
+            case OpenGL::TextureProperty::Texture_Base_Level: changed = update(texture_props_ptr->state_ptr->base_level); break;
+            case OpenGL::TextureProperty::Texture_Compare_Func: changed = update(texture_props_ptr->state_ptr->compare_function); break;
+            case OpenGL::TextureProperty::Texture_Compare_Mode: changed = update(texture_props_ptr->state_ptr->compare_mode); break;
+            case OpenGL::TextureProperty::Texture_Lod_Bias: changed = update(texture_props_ptr->state_ptr->lod_bias); break;
+            case OpenGL::TextureProperty::Texture_Mag_Filter: changed = update(texture_props_ptr->state_ptr->mag_filter); break;
+            case OpenGL::TextureProperty::Texture_Max_Level: changed = update(texture_props_ptr->state_ptr->max_level); break;
+            case OpenGL::TextureProperty::Texture_Max_Lod: changed = update(texture_props_ptr->state_ptr->max_lod); break;
+            case OpenGL::TextureProperty::Texture_Min_Filter: changed = update(texture_props_ptr->state_ptr->min_filter); break;
+            case OpenGL::TextureProperty::Texture_Min_Lod: changed = update(texture_props_ptr->state_ptr->min_lod); break;
+            case OpenGL::TextureProperty::Texture_Swizzle_A: changed = update(texture_props_ptr->state_ptr->swizzle_a); break;
+            case OpenGL::TextureProperty::Texture_Swizzle_B: changed = update(texture_props_ptr->state_ptr->swizzle_b); break;
+            case OpenGL::TextureProperty::Texture_Swizzle_G: changed = update(texture_props_ptr->state_ptr->swizzle_g); break;
+            case OpenGL::TextureProperty::Texture_Swizzle_R: changed = update(texture_props_ptr->state_ptr->swizzle_r); break;
+            case OpenGL::TextureProperty::Texture_Wrap_R: changed = update(texture_props_ptr->state_ptr->wrap_r); break;
+            case OpenGL::TextureProperty::Texture_Wrap_S: changed = update(texture_props_ptr->state_ptr->wrap_s); break;
+            case OpenGL::TextureProperty::Texture_Wrap_T: changed = update(texture_props_ptr->state_ptr->wrap_t); break;
+            default: vkgl_assert_fail(); break;
         }
 
-        if (!is_redundant_call)
+        if (changed)
         {
-            void* result_ptr = nullptr;
-
-            switch (in_property)
-            {
-                case OpenGL::TextureProperty::Depth_Stencil_Texture_Mode: result_ptr = &texture_props_ptr->state_ptr->depth_stencil_texture_mode; break;
-                case OpenGL::TextureProperty::Texture_Base_Level:         result_ptr = &texture_props_ptr->state_ptr->base_level;                 break;
-                case OpenGL::TextureProperty::Texture_Compare_Func:       result_ptr = &texture_props_ptr->state_ptr->compare_function;           break;
-                case OpenGL::TextureProperty::Texture_Compare_Mode:       result_ptr = &texture_props_ptr->state_ptr->compare_mode;               break;
-                case OpenGL::TextureProperty::Texture_Lod_Bias:           result_ptr = &texture_props_ptr->state_ptr->lod_bias;                   break;
-                case OpenGL::TextureProperty::Texture_Mag_Filter:         result_ptr = &texture_props_ptr->state_ptr->mag_filter;                 break;
-                case OpenGL::TextureProperty::Texture_Max_Level:          result_ptr = &texture_props_ptr->state_ptr->max_level;                  break;
-                case OpenGL::TextureProperty::Texture_Max_Lod:            result_ptr = &texture_props_ptr->state_ptr->max_lod;                    break;
-                case OpenGL::TextureProperty::Texture_Min_Filter:         result_ptr = &texture_props_ptr->state_ptr->min_filter;                 break;
-                case OpenGL::TextureProperty::Texture_Min_Lod:            result_ptr = &texture_props_ptr->state_ptr->min_lod;                    break;
-                case OpenGL::TextureProperty::Texture_Swizzle_A:          result_ptr = &texture_props_ptr->state_ptr->swizzle_a;                  break;
-                case OpenGL::TextureProperty::Texture_Swizzle_B:          result_ptr = &texture_props_ptr->state_ptr->swizzle_b;                  break;
-                case OpenGL::TextureProperty::Texture_Swizzle_G:          result_ptr = &texture_props_ptr->state_ptr->swizzle_g;                  break;
-                case OpenGL::TextureProperty::Texture_Swizzle_R:          result_ptr = &texture_props_ptr->state_ptr->swizzle_r;                  break;
-                case OpenGL::TextureProperty::Texture_Wrap_R:             result_ptr = &texture_props_ptr->state_ptr->wrap_r;                     break;
-                case OpenGL::TextureProperty::Texture_Wrap_S:             result_ptr = &texture_props_ptr->state_ptr->wrap_s;                     break;
-                case OpenGL::TextureProperty::Texture_Wrap_T:             result_ptr = &texture_props_ptr->state_ptr->wrap_t;                     break;
-
-                default:
-                {
-                    vkgl_assert_fail();
-                }
-            }
-
-            OpenGL::Converters::convert(in_arg_type,
-                                        in_arg_value_ptr,
-                                        1, /* in_n_vals */
-                                        property_type_map_iterator->second,
-                                        result_ptr);
-
             {
             	if (in_property == OpenGL::TextureProperty::Texture_Max_Level)
             	{

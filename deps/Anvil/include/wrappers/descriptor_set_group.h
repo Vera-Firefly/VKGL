@@ -123,6 +123,7 @@ namespace Anvil
                                                   std::shared_ptr<Anvil::DescriptorPool> in_pool = nullptr);
 
         std::shared_ptr<Anvil::DescriptorPool> create_pool(uint32_t in_n_groups) const;
+        void clear_binding_items();
 
         /** Retrieves a Vulkan instance of the descriptor set, as configured for the DSG instance's set
          *  at index @param in_n_set.

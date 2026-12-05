@@ -94,19 +94,16 @@ OpenGL::VKBufferReferenceUniquePtr OpenGL::VKBufferManager::acquire_object(const
                                                               in_frontend_object_creation_time,
                                                               ref_buffer_ptr,
                                                               in_buffer_time_marker),
-                                      std::bind(&OpenGL::VKBufferManager::on_reference_created,
-                                                this,
-                                                buffer_data_ptr,
-                                                std::placeholders::_1),
-                                      std::bind(&OpenGL::VKBufferManager::on_reference_destroyed,
-                                                this,
-                                                buffer_data_ptr,
-                                                std::placeholders::_1),
-                                      std::bind(&OpenGL::VKBufferManager::acquire_object,
-                                                this,
-                                                in_id,
-                                                in_frontend_object_creation_time,
-                                                in_buffer_time_marker) )
+                                      [this, buffer_data_ptr](OpenGL::VKBufferReference* reference) {
+                                          on_reference_created(buffer_data_ptr, reference);
+                                      },
+                                      [this, buffer_data_ptr](OpenGL::VKBufferReference* reference) {
+                                          on_reference_destroyed(buffer_data_ptr, reference);
+                                      },
+                                      [this](OpenGL::VKBufferPayload payload) {
+                                          return acquire_object(payload.id, payload.frontend_object_creation_time_marker,
+                                                                payload.backend_buffer_creation_time_marker);
+                                      })
     );
     vkgl_assert(new_reference_ptr != nullptr);
 

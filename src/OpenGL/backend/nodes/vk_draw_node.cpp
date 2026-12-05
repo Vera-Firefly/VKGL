@@ -120,8 +120,8 @@ void OpenGL::VKNodes::Draw::init_info()
 
     vkgl_assert(m_frontend_context_state_ptr != nullptr);
 
-    frontend_vao_manager_ptr->get_vao_state_ptr(m_frontend_context_state_binding_references_ptr->vao_reference_ptr->get_payload().id,
-                                               &m_frontend_context_state_binding_references_ptr->vao_reference_ptr->get_payload().time_marker,
+    frontend_vao_manager_ptr->get_vao_state_ptr(m_frontend_context_state_binding_references_ptr->vao_payload.id,
+                                               &m_frontend_context_state_binding_references_ptr->vao_payload.time_marker,
                                                &frontend_vao_state_ptr);
     vkgl_assert(frontend_vao_state_ptr != nullptr);
 
@@ -130,11 +130,12 @@ void OpenGL::VKNodes::Draw::init_info()
      * 1a. Expose as inputs any buffers the draw call uses for vertex array fetches. */
     {
 
-        m_owned_buffer_reference_ptrs.resize(frontend_vao_state_ptr->vertex_attribute_arrays.size());
+        m_owned_buffer_reference_ptrs.reserve(frontend_vao_state_ptr->vertex_attribute_arrays.size());
+        m_vertex_buffer_reference_ptrs.resize(frontend_vao_state_ptr->vertex_attribute_arrays.size());
         for (size_t attribute_index = 0; attribute_index < frontend_vao_state_ptr->vertex_attribute_arrays.size(); ++attribute_index)
         {
             const auto& current_vaa = frontend_vao_state_ptr->vertex_attribute_arrays[attribute_index];
-            VKBufferReferenceUniquePtr backend_buffer_reference_ptr;
+            OpenGL::VKBufferReference* backend_buffer_reference_ptr = nullptr;
             const auto& frontend_buffer_reference_ptr = m_frontend_context_state_binding_references_ptr->vertex_buffer_references[attribute_index];
 
             if (frontend_buffer_reference_ptr == nullptr)
@@ -142,20 +143,33 @@ void OpenGL::VKNodes::Draw::init_info()
                 continue;
             }
 
-            backend_buffer_reference_ptr = backend_buffer_manager_ptr->acquire_object(frontend_buffer_reference_ptr->get_payload().id,
-                                                                                      frontend_buffer_reference_ptr->get_payload().object_creation_time,
-                                                                                      frontend_buffer_reference_ptr->get_payload().time_marker);
+            for (size_t previous = 0; previous < attribute_index; ++previous)
+            {
+                if (m_frontend_context_state_binding_references_ptr->vertex_buffer_references[previous] == frontend_buffer_reference_ptr)
+                {
+                    backend_buffer_reference_ptr = m_vertex_buffer_reference_ptrs[previous];
+                    break;
+                }
+            }
+            if (backend_buffer_reference_ptr == nullptr)
+            {
+                auto reference = backend_buffer_manager_ptr->acquire_object(frontend_buffer_reference_ptr->get_payload().id,
+                                                                            frontend_buffer_reference_ptr->get_payload().object_creation_time,
+                                                                            frontend_buffer_reference_ptr->get_payload().time_marker);
+                backend_buffer_reference_ptr = reference.get();
+                m_owned_buffer_reference_ptrs.push_back(std::move(reference));
+            }
             vkgl_assert(backend_buffer_reference_ptr != nullptr);
 
             m_info_ptr->inputs.push_back(
-                OpenGL::NodeIO(backend_buffer_reference_ptr.get(),
+                OpenGL::NodeIO(backend_buffer_reference_ptr,
                                reinterpret_cast<VkDeviceSize>(current_vaa.pointer), /* in_start_offset */
                                backend_buffer_reference_ptr->get_payload().buffer_ptr->get_create_info_ptr()->get_size() - reinterpret_cast<VkDeviceSize>(current_vaa.pointer),
                                Anvil::PipelineStageFlagBits::VERTEX_INPUT_BIT,
                                Anvil::AccessFlagBits::VERTEX_ATTRIBUTE_READ_BIT)
             );
 
-            m_owned_buffer_reference_ptrs[attribute_index] = std::move(backend_buffer_reference_ptr);
+            m_vertex_buffer_reference_ptrs[attribute_index] = backend_buffer_reference_ptr;
         }
     }
 
@@ -592,7 +606,7 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
     //auto                                  frontend_buffer_manager_ptr      = m_frontend_ptr->get_buffer_manager_ptr             ();
     //auto                                  frontend_fb_manager_ptr          = m_frontend_ptr->get_framebuffer_manager_ptr        ();
     //auto                                  frontend_vao_manager_ptr         = m_frontend_ptr->get_vao_manager_ptr                ();
-    const auto&                 		program_payload              		= m_frontend_context_state_binding_references_ptr->program_reference_ptr->get_payload();
+    const auto& program_payload = m_frontend_context_state_binding_references_ptr->program_payload;
     SPIRVBlobID 						spirv_id 							= UINT_MAX;
 
     vkgl_assert(backend_spirv_manager_ptr != nullptr);
@@ -699,11 +713,17 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
             		    	vkgl_assert(image_view_ptr != nullptr);
             		    	vkgl_assert(sampler_ptr 	!= nullptr);
             		    	
+                        if (current_uniform_resource.samplers.size() == 1) {
+                            const Anvil::DescriptorSet::CombinedImageSamplerBindingElement item(Anvil::ImageLayout::GENERAL, image_view_ptr, sampler_ptr);
+                            if (!descriptor_set_group_ptr->set_binding_item(0, n_binding, item)) return;
+                            continue;
+                        }
             		    	sampler_binding_items.push_back(Anvil::DescriptorSet::CombinedImageSamplerBindingElement(Anvil::ImageLayout::GENERAL/* | Anvil::ImageLayout::SHADER_READ_ONLY_OPTIMAL*/,
             		    																									image_view_ptr,
             		    																									sampler_ptr) );
         		    	}
         		    	
+                        if (current_uniform_resource.samplers.size() == 1) continue;
                         if (!descriptor_set_group_ptr->set_binding_array_items(0, /* in_n_set */
                         												n_binding,
                         												Anvil::BindingElementArrayRange(0,
@@ -714,8 +734,17 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
             		}
                 else
                 {
+                    const auto& snapshots = m_frontend_context_state_binding_references_ptr->uniform_snapshots.at(n_uniform_resource);
+                    if (snapshots.size() == 1) {
+                        const auto& snapshot = snapshots.front();
+                        if (!snapshot || !snapshot->buffer) return;
+                        const Anvil::DescriptorSet::UniformBufferBindingElement item(snapshot->buffer.get(), snapshot->offset, snapshot->bytes.size());
+                        if (!descriptor_set_group_ptr->set_binding_item(0, n_binding, item)) return;
+                        continue;
+                    }
                     std::vector<Anvil::DescriptorSet::UniformBufferBindingElement> items;
-                    for (const auto& snapshot : m_frontend_context_state_binding_references_ptr->uniform_snapshots.at(n_uniform_resource)) {
+                    items.reserve(snapshots.size());
+                    for (const auto& snapshot : snapshots) {
                         if (!snapshot || !snapshot->buffer) return;
                         items.emplace_back(snapshot->buffer.get(), snapshot->offset, snapshot->bytes.size());
                     }
@@ -743,7 +772,7 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
     Anvil::PipelineID           pipeline_id                  = UINT32_MAX;
     auto                        frontend_program_manager_ptr = m_frontend_ptr->get_program_manager_ptr                                            ();
     auto                        frontend_vao_manager_ptr     = m_frontend_ptr->get_vao_manager_ptr();
-    const auto&                 program_payload              = m_frontend_context_state_binding_references_ptr->program_reference_ptr->get_payload();
+    const auto& program_payload = m_frontend_context_state_binding_references_ptr->program_payload;
     const OpenGL::PostLinkData* program_post_link_data_ptr   = nullptr;
 
     frontend_program_manager_ptr->get_program_post_link_data_ptr(program_payload.id,
@@ -996,7 +1025,7 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
 
         VkDeviceSize                          buffer_offsets[n_max_vertex_buffer_bindings];
         Anvil::Buffer*                        buffer_ptrs   [n_max_vertex_buffer_bindings];
-        const auto&                           vao_payload                                  = m_frontend_context_state_binding_references_ptr->vao_reference_ptr->get_payload();
+        const auto& vao_payload = m_frontend_context_state_binding_references_ptr->vao_payload;
         const OpenGL::VertexArrayObjectState* vao_state_ptr                                = nullptr;
 
         vkgl_assert(n_max_vertex_buffer_bindings > program_post_link_data_ptr->max_active_attribute_location);
@@ -1024,7 +1053,7 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
 
         for (const auto& current_active_attribute : program_post_link_data_ptr->active_attributes)
         {
-            const auto& backend_buffer_reference_ptr = m_owned_buffer_reference_ptrs.at(current_active_attribute.location);
+            const auto backend_buffer_reference_ptr = m_vertex_buffer_reference_ptrs.at(current_active_attribute.location);
             const auto&                        current_active_attribute_location = current_active_attribute.location;
             const auto&                        vaa_props                        = vao_state_ptr->vertex_attribute_arrays.at(current_active_attribute_location);
 
@@ -1033,8 +1062,6 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
                 if (!constants || !constants->buffer) continue;
                 buffer_ptrs[current_active_attribute_location] = constants->buffer.get();
                 buffer_offsets[current_active_attribute_location] = constants->offset + current_active_attribute_location * 16;
-                in_cmd_buffer_ptr->record_bind_vertex_buffers(current_active_attribute_location, 1,
-                    &buffer_ptrs[current_active_attribute_location], &buffer_offsets[current_active_attribute_location]);
                 continue;
             }
             if (
@@ -1047,12 +1074,18 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
 
             buffer_ptrs   [current_active_attribute_location] = backend_buffer_reference_ptr->get_payload().buffer_ptr;
             buffer_offsets[current_active_attribute_location] = reinterpret_cast<VkDeviceSize>(vaa_props.pointer);
-            // Locations may have gaps; Vulkan does not accept null vertex buffers here.
-            in_cmd_buffer_ptr->record_bind_vertex_buffers(current_active_attribute_location, 1,
-                &buffer_ptrs[current_active_attribute_location], &buffer_offsets[current_active_attribute_location]);
+        }
+        // Split at unused locations so each bound range contains valid buffers.
+        for (uint32_t first = 0; first < n_max_vertex_buffer_bindings;)
+        {
+            if (buffer_ptrs[first] == nullptr) { ++first; continue; }
+            uint32_t end = first + 1;
+            while (end < n_max_vertex_buffer_bindings && buffer_ptrs[end] != nullptr) ++end;
+            in_cmd_buffer_ptr->record_bind_vertex_buffers(first, end - first,
+                &buffer_ptrs[first], &buffer_offsets[first]);
+            first = end;
         }
 vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
-        /* TODO: Use a non-zero start binding index whenever possible */
 
         if (m_args.index_data_type != OpenGL::DrawCallIndexType::Unknown)
         {

@@ -305,19 +305,16 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                                                               ref_image_view_ptr,
                                                               ref_sampler_ptr,
                                                               in_frontend_time_marker),
-                                      std::bind(&OpenGL::VKImageManager::on_reference_created,
-                                                this,
-                                                image_data_ptr,
-                                                std::placeholders::_1),
-                                      std::bind(&OpenGL::VKImageManager::on_reference_destroyed,
-                                                this,
-                                                image_data_ptr,
-                                                std::placeholders::_1),
-                                      std::bind(&OpenGL::VKImageManager::acquire_object,
-                                                this,
-                                                in_id,
-                                                in_frontend_object_creation_time,
-                                                in_frontend_time_marker) )
+                                      [this, image_data_ptr](OpenGL::VKImageReference* reference) {
+                                          on_reference_created(image_data_ptr, reference);
+                                      },
+                                      [this, image_data_ptr](OpenGL::VKImageReference* reference) {
+                                          on_reference_destroyed(image_data_ptr, reference);
+                                      },
+                                      [this](OpenGL::VKImagePayload payload) {
+                                          return acquire_object(payload.id, payload.frontend_object_creation_time_marker,
+                                                                payload.backend_image_creation_time_marker);
+                                      })
     );
     vkgl_assert(new_reference_ptr != nullptr);
 

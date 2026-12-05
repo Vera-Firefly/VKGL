@@ -570,9 +570,7 @@ const OpenGL::GLBufferReference* OpenGL::GLStateManager::get_bound_buffer_object
                 state_ptr->vao_proxy_reference_ptr->get_payload().id, nullptr, &vao_state_ptr)) return nullptr;
         return vao_state_ptr->element_array_buffer_binding_ptr.get();
     }
-    vkgl_assert(state_ptr->nonindexed_buffer_proxy_binding_ptrs.find(in_target) != state_ptr->nonindexed_buffer_proxy_binding_ptrs.end() );
-
-    result_ptr = state_ptr->nonindexed_buffer_proxy_binding_ptrs.at(in_target).get();
+    result_ptr = state_ptr->nonindexed_buffer_proxy_binding_ptrs.at(static_cast<size_t>(in_target)).get();
     return result_ptr;
 }
 
@@ -750,7 +748,7 @@ GLuint OpenGL::GLStateManager::get_texture_binding(const uint32_t&              
     GLuint result                 = 0;
     auto   state_ptr              = reinterpret_cast<const OpenGL::ContextState*>(m_snapshot_manager_ptr->get_readonly_snapshot(OpenGL::LATEST_SNAPSHOT_AVAILABLE,
                                                                                                                                 false /* in_proxy_references_permitted */) );
-    auto   texture_unit_state_ptr = state_ptr->texture_unit_to_state_ptr_map.at(in_n_texture_unit).get();
+    const auto* texture_unit_state_ptr = &state_ptr->texture_image_units.at(in_n_texture_unit);
 
     vkgl_assert(texture_unit_state_ptr != nullptr);
     if (texture_unit_state_ptr != nullptr)
@@ -793,7 +791,7 @@ void OpenGL::GLStateManager::get_texture_binding_parameter(const OpenGL::Texture
     GLuint      result                = 0;
     auto        state_ptr             = reinterpret_cast<const OpenGL::ContextState*>(m_snapshot_manager_ptr->get_readonly_snapshot(OpenGL::LATEST_SNAPSHOT_AVAILABLE,
                                                                                                                                     false /* in_proxy_references_permitted */) );
-    const auto& texture_unit_data_ptr = state_ptr->texture_unit_to_state_ptr_map.at(state_ptr->active_texture_unit).get();;
+    const auto* texture_unit_data_ptr = &state_ptr->texture_image_units.at(state_ptr->active_texture_unit);
 
     switch (in_pname)
     {
@@ -927,17 +925,7 @@ void OpenGL::GLStateManager::init_texture_units()
     vkgl_assert(n_texture_units != 0);
     auto           state_ptr       = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
 
-    for (uint32_t n_texture_unit = 0;
-                  n_texture_unit < n_texture_units;
-                ++n_texture_unit)
-    {
-        state_ptr->texture_unit_to_state_ptr_map[n_texture_unit].reset(new TextureUnitState() );
-
-        if (state_ptr->texture_unit_to_state_ptr_map[n_texture_unit] == nullptr)
-        {
-            vkgl_assert(state_ptr->texture_unit_to_state_ptr_map[n_texture_unit] != nullptr);
-        }
-    }
+    state_ptr->texture_image_units.resize(n_texture_units);
 
 }
 
@@ -1102,15 +1090,14 @@ void OpenGL::GLStateManager::set_bound_buffer_object(const OpenGL::BufferTarget&
     FUN_ENTRY(DEBUG_DEPTH);
     
     auto state_ptr    = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
-    auto map_iterator = state_ptr->nonindexed_buffer_proxy_binding_ptrs.find(in_target);
+    auto& binding = state_ptr->nonindexed_buffer_proxy_binding_ptrs.at(static_cast<size_t>(in_target));
+    vkgl_assert(in_target != OpenGL::BufferTarget::Element_Array_Buffer);
 
-    vkgl_assert(map_iterator != state_ptr->nonindexed_buffer_proxy_binding_ptrs.end() );
-
-    if ((in_buffer_reference_ptr == nullptr && map_iterator->second != nullptr)                                                      ||
-        (in_buffer_reference_ptr != nullptr && map_iterator->second == nullptr)                                                      ||
-        (in_buffer_reference_ptr != nullptr && map_iterator->second != nullptr && *in_buffer_reference_ptr != *map_iterator->second) )
+    if ((in_buffer_reference_ptr == nullptr && binding != nullptr)                                                      ||
+        (in_buffer_reference_ptr != nullptr && binding == nullptr)                                                      ||
+        (in_buffer_reference_ptr != nullptr && binding != nullptr && *in_buffer_reference_ptr != *binding) )
     {
-        state_ptr->nonindexed_buffer_proxy_binding_ptrs[in_target] = std::move(in_buffer_reference_ptr);
+        binding = std::move(in_buffer_reference_ptr);
     }
 }
 
@@ -1622,7 +1609,7 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
     FUN_ENTRY(DEBUG_DEPTH);
 
     auto state_ptr              = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
-    auto texture_unit_state_ptr = state_ptr->texture_unit_to_state_ptr_map.at(in_n_texture_unit).get();
+    auto* texture_unit_state_ptr = &state_ptr->texture_image_units.at(in_n_texture_unit);
 
     vkgl_assert(texture_unit_state_ptr != nullptr);
     if (texture_unit_state_ptr != nullptr)

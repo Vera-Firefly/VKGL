@@ -689,6 +689,27 @@ bool Anvil::DescriptorSet::set_inline_uniform_block_binding_data(const BindingIn
     return result;
 }
 
+void Anvil::DescriptorSet::clear_binding_items()
+{
+    for (auto& binding : m_binding_ptrs) {
+        const bool inline_uniform = std::any_of(binding.second.begin(), binding.second.end(), [](const BindingItemUniquePtr& item) {
+            return item && item->type_vk == Anvil::DescriptorType::INLINE_UNIFORM_BLOCK;
+        });
+        if (inline_uniform) { binding.second.clear(); continue; }
+        for (auto& item : binding.second) {
+            if (!item) continue;
+            item->buffer_ptr = nullptr;
+            item->buffer_view_ptr = nullptr;
+            item->image_view_ptr = nullptr;
+            item->sampler_ptr = nullptr;
+            item->iub_update_data_ptr.reset();
+            item->type_vk = Anvil::DescriptorType::UNKNOWN;
+            item->dirty = false;
+        }
+    }
+    m_dirty = false;
+}
+
 bool Anvil::DescriptorSet::update(const DescriptorSetUpdateMethod& in_update_method) const
 {
     bool result;

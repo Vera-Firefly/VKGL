@@ -6,6 +6,7 @@
 #define VKGL_TYPES_STRUCTS_H
 
 #include "OpenGL/types_interfaces.h"
+#include <array>
 
 #include "deps/glm/glm/glm.hpp"
 #include "deps/glm/glm/ext.hpp"
@@ -305,7 +306,6 @@ namespace OpenGL
     	
     	struct SamplerInfo
     	{
-        	OpenGL::GLTextureReferenceUniquePtr gl_texture_reference_ptr;
         	OpenGL::VKImageReferenceUniquePtr vk_image_reference_ptr;
         	TextureUnit								texture_unit;
         	Anvil::ImageView* 						image_view_ptr;
@@ -947,24 +947,20 @@ namespace OpenGL
     /* Rendering context state */
     typedef struct GLContextStateBindingReferences
     {
-        //OpenGL::GLFramebufferReferenceUniquePtr  draw_framebuffer_reference_ptr;
-        //OpenGL::GLFramebufferReferenceUniquePtr  read_framebuffer_reference_ptr;
-        //OpenGL::GLRenderbufferReferenceUniquePtr renderbuffer_reference_ptr;
-
-        //std::unordered_map<IndexedBufferTarget,  IndexedBufferBinding, IndexedBufferTargetHashFunction> indexed_buffer_binding_ptrs;
-        //std::unordered_map<OpenGL::BufferTarget, OpenGL::GLBufferReferenceUniquePtr>                    nonindexed_buffer_binding_ptrs;
-        OpenGL::GLProgramReferenceUniquePtr program_reference_ptr;
-        OpenGL::GLVAOReferenceUniquePtr     vao_reference_ptr;
+        // The accompanying context snapshot retains the program and VAO versions.
+        OpenGL::GLPayload program_payload;
+        OpenGL::GLPayload vao_payload;
         // Capture buffer storage at draw submission, independently of VAO pointer setup.
-        std::vector<OpenGL::GLBufferReferenceUniquePtr> vertex_buffer_references;
+        std::vector<OpenGL::GLBufferReferenceUniquePtr> owned_vertex_buffer_references;
+        std::vector<OpenGL::GLBufferReference*> vertex_buffer_references;
         OpenGL::GLBufferReferenceUniquePtr index_buffer_reference;
         std::vector<std::vector<OpenGL::GLTextureReferenceUniquePtr>> sampled_textures;
         std::vector<std::vector<std::shared_ptr<UniformBufferSnapshot>>> uniform_snapshots;
 
-        GLContextStateBindingReferences(OpenGL::GLProgramReferenceUniquePtr in_program_reference_ptr,
-                                        OpenGL::GLVAOReferenceUniquePtr     	in_vao_reference_ptr)
-            :program_reference_ptr(std::move(in_program_reference_ptr) ),
-             vao_reference_ptr    (std::move(in_vao_reference_ptr)     	)
+        GLContextStateBindingReferences(const OpenGL::GLPayload& in_program_payload,
+                                       const OpenGL::GLPayload& in_vao_payload)
+            :program_payload(in_program_payload),
+             vao_payload(in_vao_payload)
         {
             /* Stub */
         }
@@ -1087,9 +1083,8 @@ namespace OpenGL
         OpenGL::GLRenderbufferReferenceUniquePtr renderbuffer_proxy_reference_ptr;
 
         std::unordered_map<IndexedBufferTarget,  IndexedBufferBinding, IndexedBufferTargetHashFunction> indexed_buffer_proxy_binding_ptrs;
-        std::unordered_map<OpenGL::BufferTarget, OpenGL::GLBufferReferenceUniquePtr>                    nonindexed_buffer_proxy_binding_ptrs;
+        std::array<OpenGL::GLBufferReferenceUniquePtr, static_cast<size_t>(OpenGL::BufferTarget::Unknown)> nonindexed_buffer_proxy_binding_ptrs;
         OpenGL::GLProgramReferenceUniquePtr                                                             program_proxy_reference_ptr;
-        std::unordered_map<TextureUnit, OpenGL::TextureUnitStateUniquePtr>                              texture_unit_to_state_ptr_map;
         OpenGL::GLVAOReferenceUniquePtr                                                                 vao_proxy_reference_ptr;
 
         OpenGL::HintMode hint_fragment_shader_derivative;

@@ -7,6 +7,7 @@
 #include "Anvil/include/wrappers/buffer.h"
 #include "Anvil/include/wrappers/image.h"
 #include "Anvil/include/wrappers/descriptor_set_group.h"
+#include "Anvil/include/wrappers/descriptor_pool.h"
 #include <unordered_set>
 #include <chrono>
 #include <cstdio>
@@ -2054,6 +2055,7 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
     auto prepass_time = start_time, graph_time = start_time, record_time = start_time, retire_time = start_time;
     m_profile_submit_count = 0;
     m_profile_pool_count = 0;
+    m_profile_descriptor_group_count = 0;
 
     /* Go through active submissions and check if any of the already scheduled ones have already finished executing GPU-side.
      *
@@ -2201,8 +2203,8 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
             passes += group->uses_renderpass;
             for (const auto node : group->graph_node_ptrs) draws += node->get_type() == FrameGraphNodeType::Draw;
         }
-        fprintf(stderr, "[VKGL perf] nodes=%zu groups=%zu submits=%u semaphores=%zu descriptor_pools=%u retire_ms=%.2f prepass_ms=%.2f graph_ms=%.2f record_ms=%.2f submit_ms=%.2f draws=%zu passes=%zu\n",
-            node_ptrs.size(), group_node_ptrs.size(), m_profile_submit_count, sem_ptrs.size(), m_profile_pool_count,
+        fprintf(stderr, "[VKGL perf] nodes=%zu groups=%zu submits=%u semaphores=%zu descriptor_pools=%u descriptor_groups=%u retire_ms=%.2f prepass_ms=%.2f graph_ms=%.2f record_ms=%.2f submit_ms=%.2f draws=%zu passes=%zu\n",
+            node_ptrs.size(), group_node_ptrs.size(), m_profile_submit_count, sem_ptrs.size(), m_profile_pool_count, m_profile_descriptor_group_count,
             ms(start_time, retire_time), ms(retire_time, prepass_time), ms(prepass_time, graph_time), ms(graph_time, record_time), ms(record_time, Clock::now()), draws, passes);
     }
     // Acquisition may belong to an earlier flush, or outlive this execution if
@@ -2266,26 +2268,64 @@ void OpenGL::VKFrameGraph::retire_present(VKGL::Fence* target)
     }
 }
 
-Anvil::DescriptorSetGroupUniquePtr OpenGL::VKFrameGraph::allocate_descriptor_set_group(const Anvil::DescriptorSetGroup* in_template)
+std::shared_ptr<Anvil::DescriptorSetGroup> OpenGL::VKFrameGraph::allocate_descriptor_set_group(const Anvil::DescriptorSetGroup* in_template)
 {
-    auto& chunk = m_descriptor_pool_chunks[in_template];
-    if (!chunk.remaining) {
-        chunk.pool = in_template->create_pool(chunk.capacity);
-        if (!chunk.pool) return nullptr;
-        ++m_profile_pool_count;
-        chunk.remaining = chunk.capacity;
+    std::map<uint32_t, uint64_t> counts;
+    const auto layouts = in_template->get_descriptor_set_create_info();
+    std::vector<uintptr_t> group_key;
+    group_key.reserve(layouts->size());
+    for (const auto layout : *layouts) group_key.push_back(reinterpret_cast<uintptr_t>(layout));
+    auto& cache = m_descriptor_set_groups[group_key];
+    while (cache.next < cache.groups.size()) {
+        auto& group = cache.groups[cache.next++];
+        if (group.use_count() == 1) {
+            group->clear_binding_items();
+            return group;
+        }
     }
-    --chunk.remaining;
-    auto result = Anvil::DescriptorSetGroup::create(in_template, chunk.pool);
-    if (result) return result;
-    chunk.capacity = std::max(1u, chunk.capacity / 2);
-    chunk.pool = in_template->create_pool(chunk.capacity);
-    chunk.remaining = 0;
-    if (!chunk.pool) return nullptr;
-    ++m_profile_pool_count;
-    result = Anvil::DescriptorSetGroup::create(in_template, chunk.pool);
-    if (result) chunk.remaining = chunk.capacity - 1;
-    return result;
+    auto retain_group = [this, &cache](Anvil::DescriptorSetGroupUniquePtr group) {
+        ++m_profile_descriptor_group_count;
+        std::shared_ptr<Anvil::DescriptorSetGroup> result(std::move(group));
+        cache.groups.push_back(result);
+        cache.next = cache.groups.size();
+        return result;
+    };
+    for (const auto layout : *layouts) {
+        if (!layout) continue;
+        uint32_t variable_index = UINT32_MAX, variable_size = 0;
+        const bool variable = layout->contains_variable_descriptor_count_binding(&variable_index, &variable_size);
+        for (uint32_t i = 0; i < layout->get_n_bindings(); ++i) {
+            Anvil::DescriptorType type;
+            uint32_t binding, size;
+            layout->get_binding_properties_by_index_number(i, &binding, &type, &size, nullptr, nullptr, nullptr);
+            counts[static_cast<uint32_t>(type)] += variable && binding == variable_index ? variable_size : size;
+        }
+    }
+    std::vector<uint64_t> key{layouts->size()};
+    for (const auto& count : counts) { key.push_back(count.first); key.push_back(count.second); }
+    auto& chunks = m_descriptor_pool_chunks[key];
+    for (auto& chunk : chunks) {
+        if (!chunk.remaining) continue;
+        --chunk.remaining;
+        auto result = Anvil::DescriptorSetGroup::create(in_template, chunk.pool);
+        if (result) return retain_group(std::move(result));
+        chunk.remaining = 0;
+    }
+    DescriptorPoolChunk chunk;
+    do {
+        chunk.pool = in_template->create_pool(chunk.capacity);
+        if (chunk.pool) {
+            ++m_profile_pool_count;
+            auto result = Anvil::DescriptorSetGroup::create(in_template, chunk.pool);
+            if (result) {
+                chunk.remaining = chunk.capacity - 1;
+                chunks.push_back(std::move(chunk));
+                return retain_group(std::move(result));
+            }
+        }
+        chunk.capacity /= 2;
+    } while (chunk.capacity);
+    return nullptr;
 }
 
 bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNodeUniquePtr>& in_node_ptrs)
@@ -2354,7 +2394,34 @@ bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNod
         if (!buffer || !buffer->write(0, uniform_bytes.size(), uniform_bytes.data())) return false;
         for (const auto& snapshot : pending) snapshot->buffer = buffer;
     }
-    m_descriptor_pool_chunks.clear();
+    // Cached sets can be reused only after all draws using them have retired.
+    size_t idle_groups = 0;
+    for (auto bucket = m_descriptor_set_groups.begin(); bucket != m_descriptor_set_groups.end();) {
+        auto& groups = bucket->second.groups;
+        bucket->second.next = 0;
+        groups.erase(std::remove_if(groups.begin(), groups.end(), [&idle_groups](const auto& group) {
+            return group.use_count() == 1 && ++idle_groups > 1024;
+        }), groups.end());
+        if (groups.empty()) bucket = m_descriptor_set_groups.erase(bucket);
+        else ++bucket;
+    }
+    // Draws and cached sets retain pools; only unreferenced pools can be reset.
+    size_t idle_pools = 0;
+    for (auto bucket = m_descriptor_pool_chunks.begin(); bucket != m_descriptor_pool_chunks.end();) {
+        auto& chunks = bucket->second;
+        for (auto chunk = chunks.begin(); chunk != chunks.end();) {
+            if (chunk->pool.use_count() == 1) {
+                if (++idle_pools > 128 || !chunk->pool->reset()) {
+                    chunk = chunks.erase(chunk);
+                    continue;
+                }
+                chunk->remaining = chunk->capacity;
+            }
+            ++chunk;
+        }
+        if (chunks.empty()) bucket = m_descriptor_pool_chunks.erase(bucket);
+        else ++bucket;
+    }
     for (auto& current_node_ptr : in_node_ptrs)
     {
         if (current_node_ptr->requires_cpu_prepass() )
@@ -2363,8 +2430,6 @@ bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNod
         }
     }
 
-    // Draws retain shared pools until their submission fence completes.
-    m_descriptor_pool_chunks.clear();
     return true;
 }
 
