@@ -7,6 +7,7 @@
 #include "Common/types.h"
 #include "OpenGL/types.h"
 #include "OpenGL/context.h"
+#include "OpenGL/texture_target.h"
 #include "OpenGL/converters.h"
 #include "OpenGL/uniform_data.h"
 #include "OpenGL/frontend/gl_buffer_manager.h"
@@ -616,8 +617,7 @@ void OpenGL::Context::bind_buffer_base(const OpenGL::BufferTarget& in_target,
                      in_index,
                      in_buffer,
                      0, /* in_offset */
-                     m_gl_buffer_manager_ptr->get_buffer_size(in_buffer,
-                                                                      nullptr /* in_opt_time_marker_ptr */) );
+                     static_cast<GLsizeiptr>(-1));
 }
 
 void OpenGL::Context::bind_buffer_range(const OpenGL::BufferTarget& in_target,
@@ -633,6 +633,8 @@ void OpenGL::Context::bind_buffer_range(const OpenGL::BufferTarget& in_target,
 
     m_gl_buffer_manager_ptr->mark_id_as_alive(in_buffer);
 
+    m_gl_state_manager_ptr->set_bound_buffer_object(in_target,
+        m_gl_buffer_manager_ptr->acquire_current_latest_snapshot_reference(in_buffer));
     auto buffer_reference_ptr = m_gl_buffer_manager_ptr->acquire_current_latest_snapshot_reference(in_buffer);
     
     if (buffer_reference_ptr == nullptr)
@@ -2615,6 +2617,11 @@ void OpenGL::Context::get_parameter(const OpenGL::ContextProperty&    in_pname,
                                     const OpenGL::GetSetArgumentType& in_arg_type,
                                     void*                             out_arg_value_ptr) const
 {
+    if (in_pname == ContextProperty::Sampler_Binding) {
+        const GLuint id = m_gl_texture_manager_ptr->get_bound_sampler(m_gl_state_manager_ptr->get_state()->active_texture_unit);
+        Converters::convert(GetSetArgumentType::Unsigned_Int, &id, 1, in_arg_type, out_arg_value_ptr);
+        return;
+    }
     if (in_pname == OpenGL::ContextProperty::Vertex_Array_Binding) {
         const GLuint id = m_gl_state_manager_ptr->get_bound_vertex_array_object()->get_payload().id;
         OpenGL::Converters::convert(GetSetArgumentType::Unsigned_Int, &id, 1, in_arg_type, out_arg_value_ptr);
@@ -2683,6 +2690,14 @@ void OpenGL::Context::get_parameter_indexed(const OpenGL::ContextProperty&    in
                                             const GLuint&                     in_index,
                                             void*                             out_data_ptr) const
 {
+    if (in_pname == ContextProperty::Sampler_Binding) {
+        if (in_index >= m_gl_limits_ptr->get_max_combined_texture_image_units()) {
+            m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Value); return;
+        }
+        const GLuint id = m_gl_texture_manager_ptr->get_bound_sampler(in_index);
+        Converters::convert(GetSetArgumentType::Unsigned_Int, &id, 1, in_arg_type, out_data_ptr);
+        return;
+    }
     if (in_pname == ContextProperty::Blend || in_pname == ContextProperty::Blend_Equation_RGB ||
         in_pname == ContextProperty::Blend_Equation_Alpha || in_pname == ContextProperty::Blend_Src_RGB ||
         in_pname == ContextProperty::Blend_Dst_RGB || in_pname == ContextProperty::Blend_Src_Alpha ||
@@ -4743,12 +4758,16 @@ void OpenGL::Context::set_viewport(const int32_t& in_x,
                                          in_height);
 }
 
-void OpenGL::Context::tex_buffer(const OpenGL::InternalFormat& in_internalformat,
-                                 const GLuint&                 in_buffer)
+void OpenGL::Context::tex_buffer(const OpenGL::InternalFormat& in_internalformat, const GLuint& in_buffer)
 {
-    FUN_ENTRY(DEBUG_DEPTH);
-    
-    vkgl_not_implemented();
+    const auto texture = m_gl_state_manager_ptr->get_texture_binding(
+        m_gl_state_manager_ptr->get_state()->active_texture_unit, TextureTarget::Texture_Buffer);
+    if (!texture || (in_buffer && !m_gl_buffer_manager_ptr->is_alive_id(in_buffer))) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Operation);
+        return;
+    }
+    auto reference = m_gl_buffer_manager_ptr->acquire_current_latest_snapshot_reference(in_buffer);
+    m_gl_texture_manager_ptr->set_texture_buffer(texture, in_internalformat, std::move(reference));
 }
 
 void OpenGL::Context::tex_image_1d(const OpenGL::TextureTarget&  in_target,
@@ -4835,7 +4854,7 @@ void OpenGL::Context::tex_image_2d(const OpenGL::TextureTarget&  in_target,
                                                              1, /* in_depth  */
                                                              in_border,
                                                              1,     /* in_n_samples              */
-                                                             true); /* in_fixed_sample_locations */
+                                                             true, std::max(0, cube_face_layer(in_target))); /* in_fixed_sample_locations */
     
         m_backend_gl_callbacks_ptr->tex_image_2d(texture_id,
                                                  in_level,
@@ -4845,7 +4864,7 @@ void OpenGL::Context::tex_image_2d(const OpenGL::TextureTarget&  in_target,
                                                  in_border,
                                                  in_format,
                                                  in_type,
-                                                 in_pixels_ptr);
+                                                 in_pixels_ptr, std::max(0, cube_face_layer(in_target)));
     }
 }
 
@@ -4974,7 +4993,7 @@ void OpenGL::Context::tex_sub_image_2d(const OpenGL::TextureTarget& in_target,
                                                  in_height,
                                                  in_format,
                                                  in_type,
-                                                 in_pixels);
+                                                 in_pixels, std::max(0, cube_face_layer(in_target)));
 #else
     vkgl_not_implemented();
 #endif

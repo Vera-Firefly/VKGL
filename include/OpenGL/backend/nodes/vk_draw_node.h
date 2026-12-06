@@ -144,6 +144,8 @@ namespace OpenGL
             std::vector<OpenGL::VKBufferReferenceUniquePtr> m_owned_buffer_reference_ptrs;
             std::vector<OpenGL::VKBufferReference*> m_vertex_buffer_reference_ptrs;
             std::vector<OpenGL::VKImageReferenceUniquePtr> m_backend_image_reference_ptrs;
+            std::vector<std::shared_ptr<Anvil::Sampler>> m_samplers;
+            std::vector<Anvil::BufferViewUniquePtr> m_texel_buffer_views;
             std::vector<Anvil::DescriptorSet*> 					m_descriptor_set_ptrs;
 
             struct Args

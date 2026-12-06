@@ -280,6 +280,7 @@ namespace OpenGL
         std::vector<uint8_t> bytes;
         std::shared_ptr<Anvil::Buffer> buffer;
         uint64_t offset = 0;
+        uint64_t range = 0;
     };
 
     typedef struct UniformResource
@@ -298,6 +299,8 @@ namespace OpenGL
         	bool 									is_default_uniform_buffer;
         	std::vector<BufferInfo> 				buffers;
             std::shared_ptr<UniformBufferSnapshot> snapshot;
+            uint32_t uniform_block_index = UINT32_MAX;
+            uint32_t data_size = 0;
         	
         	BufferBlockInfo();
         	~BufferBlockInfo();
@@ -308,6 +311,7 @@ namespace OpenGL
     	{
         	OpenGL::VKImageReferenceUniquePtr vk_image_reference_ptr;
         	TextureUnit								texture_unit;
+            TextureTarget target = TextureTarget::_2D;
         	Anvil::ImageView* 						image_view_ptr;
         	Anvil::Sampler* 						sampler_ptr;
         	
@@ -954,8 +958,67 @@ namespace OpenGL
         std::vector<OpenGL::GLBufferReferenceUniquePtr> owned_vertex_buffer_references;
         std::vector<OpenGL::GLBufferReference*> vertex_buffer_references;
         OpenGL::GLBufferReferenceUniquePtr index_buffer_reference;
-        std::vector<std::vector<OpenGL::GLTextureReferenceUniquePtr>> sampled_textures;
-        std::vector<std::vector<std::shared_ptr<UniformBufferSnapshot>>> uniform_snapshots;
+        struct UniformResourceRange
+        {
+            size_t offset = 0;
+            size_t count = 0;
+        };
+        std::vector<UniformResourceRange> uniform_resource_ranges;
+        std::vector<OpenGL::GLTextureReferenceUniquePtr> sampled_textures;
+        std::vector<std::shared_ptr<const TextureState>> sampled_samplers;
+        std::vector<std::shared_ptr<UniformBufferSnapshot>> uniform_snapshots;
+        std::vector<GLBufferReferenceUniquePtr> uniform_buffer_references;
+        std::vector<GLBufferReferenceUniquePtr> texel_buffer_references;
+        std::vector<InternalFormat> texel_buffer_formats;
+
+        template<typename CaptureTexture>
+        bool capture_uniform_resources(const std::vector<UniformResource>& resources, CaptureTexture&& capture_texture)
+        {
+            uniform_resource_ranges.clear();
+            uniform_resource_ranges.resize(resources.size());
+            sampled_textures.clear();
+            sampled_samplers.clear();
+            uniform_snapshots.clear();
+            uniform_buffer_references.clear();
+            texel_buffer_references.clear();
+            texel_buffer_formats.clear();
+            size_t texture_count = 0;
+            size_t snapshot_count = 0;
+            for (const auto& resource : resources)
+            {
+                if (resource.binding == UINT32_MAX) continue;
+                if (resource.is_sampler) texture_count += resource.samplers.size();
+                else snapshot_count += resource.buffer_blocks.size();
+            }
+            sampled_textures.reserve(texture_count);
+            sampled_samplers.reserve(texture_count);
+            uniform_snapshots.reserve(snapshot_count);
+            for (size_t i = 0; i < resources.size(); ++i)
+            {
+                const auto& resource = resources[i];
+                if (resource.binding == UINT32_MAX) continue;
+                auto& range = uniform_resource_ranges[i];
+                if (resource.is_sampler)
+                {
+                    range.offset = sampled_textures.size();
+                    range.count = resource.samplers.size();
+                    for (const auto& sampler : resource.samplers)
+                    {
+                        auto texture = capture_texture(sampler.texture_unit, resource.binding, sampler.target);
+                        if (!texture) return false;
+                        sampled_textures.push_back(std::move(texture));
+                    }
+                }
+                else
+                {
+                    range.offset = uniform_snapshots.size();
+                    range.count = resource.buffer_blocks.size();
+                    for (const auto& block : resource.buffer_blocks)
+                        uniform_snapshots.push_back(block.snapshot);
+                }
+            }
+            return true;
+        }
 
         GLContextStateBindingReferences(const OpenGL::GLPayload& in_program_payload,
                                        const OpenGL::GLPayload& in_vao_payload)

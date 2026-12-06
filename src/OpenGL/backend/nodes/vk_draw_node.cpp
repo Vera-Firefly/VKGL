@@ -15,6 +15,9 @@
 #include "OpenGL/backend/nodes/vk_draw_node.h"
 #include "OpenGL/perf_scope.h"
 #include "OpenGL/backend/vk_buffer_manager.h"
+#include "OpenGL/backend/vk_format_manager.h"
+#include "Anvil/include/misc/buffer_view_create_info.h"
+#include "Anvil/include/wrappers/buffer_view.h"
 #include "OpenGL/backend/vk_image_manager.h"
 #include "OpenGL/backend/vk_gfx_pipeline_manager.h"
 #include "OpenGL/backend/vk_spirv_manager.h"
@@ -195,6 +198,38 @@ void OpenGL::VKNodes::Draw::init_info()
         );
 
         m_index_buffer_reference_ptr = std::move(backend_index_buffer_reference_ptr);
+    }
+
+
+    for (size_t i = 0; i < m_frontend_context_state_binding_references_ptr->uniform_buffer_references.size(); ++i) {
+        const auto& frontend = m_frontend_context_state_binding_references_ptr->uniform_buffer_references[i];
+        if (!frontend) continue;
+        const auto& payload = frontend->get_payload();
+        auto reference = backend_buffer_manager_ptr->acquire_object(payload.id, payload.object_creation_time, payload.time_marker);
+        if (!reference) continue;
+        const auto& snapshot = m_frontend_context_state_binding_references_ptr->uniform_snapshots[i];
+        snapshot->buffer = std::shared_ptr<Anvil::Buffer>(reference->get_payload().buffer_ptr, [](Anvil::Buffer*) {});
+        m_info_ptr->inputs.emplace_back(reference.get(), snapshot->offset, snapshot->range,
+            Anvil::PipelineStageFlagBits::VERTEX_SHADER_BIT | Anvil::PipelineStageFlagBits::FRAGMENT_SHADER_BIT,
+            Anvil::AccessFlagBits::UNIFORM_READ_BIT);
+        m_owned_buffer_reference_ptrs.push_back(std::move(reference));
+    }
+
+    const auto& texels = m_frontend_context_state_binding_references_ptr->texel_buffer_references;
+    m_texel_buffer_views.resize(texels.size());
+    for (size_t i = 0; i < texels.size(); ++i) {
+        if (!texels[i]) continue;
+        const auto& payload = texels[i]->get_payload();
+        auto reference = backend_buffer_manager_ptr->acquire_object(payload.id, payload.object_creation_time, payload.time_marker);
+        const auto format = m_backend_ptr->get_format_manager_ptr()->get_best_fit_anvil_format(
+            m_frontend_context_state_binding_references_ptr->texel_buffer_formats[i], Anvil::FormatFeatureFlagBits::UNIFORM_TEXEL_BUFFER_BIT);
+        auto* buffer = reference->get_payload().buffer_ptr;
+        m_texel_buffer_views[i] = Anvil::BufferView::create(Anvil::BufferViewCreateInfo::create(
+            m_backend_ptr->get_device_ptr(), buffer, format, 0, VK_WHOLE_SIZE));
+        m_info_ptr->inputs.emplace_back(reference.get(), 0, buffer->get_create_info_ptr()->get_size(),
+            Anvil::PipelineStageFlagBits::VERTEX_SHADER_BIT | Anvil::PipelineStageFlagBits::FRAGMENT_SHADER_BIT,
+            Anvil::AccessFlagBits::SHADER_READ_BIT);
+        m_owned_buffer_reference_ptrs.push_back(std::move(reference));
     }
 
     /* 2. Expose any render-targets we modify with the draw call as outputs. They also need to be marked as inputs,
@@ -687,7 +722,16 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
             					i < current_uniform_resource.samplers.size();
             					i++)
             			{
-                        const auto& gl_texture_reference_ptr = m_frontend_context_state_binding_references_ptr->sampled_textures.at(n_uniform_resource).at(i);
+                        const auto& range = m_frontend_context_state_binding_references_ptr->uniform_resource_ranges.at(n_uniform_resource);
+                        if (current_uniform_resource.samplers[i].target == TextureTarget::Texture_Buffer) {
+                            auto* view = m_texel_buffer_views.at(range.offset + i).get();
+                            if (!view) return;
+                            const Anvil::DescriptorSet::UniformTexelBufferBindingElement item(view);
+                            if (!descriptor_set_group_ptr->set_binding_array_items(0, n_binding,
+                                    Anvil::BindingElementArrayRange(i, 1), &item)) return;
+                            continue;
+                        }
+                        const auto& gl_texture_reference_ptr = m_frontend_context_state_binding_references_ptr->sampled_textures.at(range.offset + i);
                         if (!gl_texture_reference_ptr) return;
                         const auto& payload = gl_texture_reference_ptr->get_payload();
                         auto vk_image_reference_ptr = backend_image_manager_ptr->acquire_object(payload.id, payload.object_creation_time, payload.time_marker);
@@ -697,6 +741,16 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
                         }
                         auto image_view_ptr = vk_image_reference_ptr->get_payload().image_view_ptr;
                         auto sampler_ptr = vk_image_reference_ptr->get_payload().sampler_ptr;
+                        const auto slot = range.offset + i;
+                        if (slot < m_frontend_context_state_binding_references_ptr->sampled_samplers.size()) {
+                            const auto& sampler = m_frontend_context_state_binding_references_ptr->sampled_samplers[slot];
+                            if (sampler) {
+                                auto retained = backend_image_manager_ptr->get_sampler(sampler);
+                                sampler_ptr = retained.get();
+                                m_samplers.push_back(std::move(retained));
+                                image_view_ptr = backend_image_manager_ptr->get_sampling_view(vk_image_reference_ptr.get(), *sampler);
+                            }
+                        }
                         if (!image_view_ptr || !sampler_ptr) return;
                             Anvil::ImageSubresourceRange sampled_range;
                             sampled_range.aspect_mask = image_view_ptr->get_create_info_ptr()->get_aspect();
@@ -723,7 +777,8 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
             		    																									sampler_ptr) );
         		    	}
         		    	
-                        if (current_uniform_resource.samplers.size() == 1) continue;
+                        if (current_uniform_resource.samplers.size() == 1 ||
+                            current_uniform_resource.samplers.front().target == TextureTarget::Texture_Buffer) continue;
                         if (!descriptor_set_group_ptr->set_binding_array_items(0, /* in_n_set */
                         												n_binding,
                         												Anvil::BindingElementArrayRange(0,
@@ -734,19 +789,21 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
             		}
                 else
                 {
-                    const auto& snapshots = m_frontend_context_state_binding_references_ptr->uniform_snapshots.at(n_uniform_resource);
-                    if (snapshots.size() == 1) {
-                        const auto& snapshot = snapshots.front();
+                    const auto& range = m_frontend_context_state_binding_references_ptr->uniform_resource_ranges.at(n_uniform_resource);
+                    const auto& snapshots = m_frontend_context_state_binding_references_ptr->uniform_snapshots;
+                    if (range.count == 1) {
+                        const auto& snapshot = snapshots.at(range.offset);
                         if (!snapshot || !snapshot->buffer) return;
-                        const Anvil::DescriptorSet::UniformBufferBindingElement item(snapshot->buffer.get(), snapshot->offset, snapshot->bytes.size());
+                        const Anvil::DescriptorSet::UniformBufferBindingElement item(snapshot->buffer.get(), snapshot->offset, snapshot->range ? snapshot->range : snapshot->bytes.size());
                         if (!descriptor_set_group_ptr->set_binding_item(0, n_binding, item)) return;
                         continue;
                     }
                     std::vector<Anvil::DescriptorSet::UniformBufferBindingElement> items;
-                    items.reserve(snapshots.size());
-                    for (const auto& snapshot : snapshots) {
+                    items.reserve(range.count);
+                    for (size_t i = 0; i < range.count; ++i) {
+                        const auto& snapshot = snapshots.at(range.offset + i);
                         if (!snapshot || !snapshot->buffer) return;
-                        items.emplace_back(snapshot->buffer.get(), snapshot->offset, snapshot->bytes.size());
+                        items.emplace_back(snapshot->buffer.get(), snapshot->offset, snapshot->range ? snapshot->range : snapshot->bytes.size());
                     }
                     if (!descriptor_set_group_ptr->set_binding_array_items(0, n_binding,
                         Anvil::BindingElementArrayRange(0, items.size()), items.data())) return;
@@ -1087,20 +1144,21 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
         }
 vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
 
-        if (m_args.index_data_type != OpenGL::DrawCallIndexType::Unknown)
-        {
-            auto index_buffer_ptr = m_index_buffer_reference_ptr->get_payload().buffer_ptr;
-
-            vkgl_assert(m_args.index_data_type == OpenGL::DrawCallIndexType::Unsigned_Int    ||
-                        m_args.index_data_type == OpenGL::DrawCallIndexType::Unsigned_Short);
-
-            in_cmd_buffer_ptr->record_bind_index_buffer(index_buffer_ptr,
-                                                        m_args.index_buffer_offset,
-                                                        (m_args.index_data_type == OpenGL::DrawCallIndexType::Unsigned_Int) ? Anvil::IndexType::UINT32
-                                                                                                                            : Anvil::IndexType::UINT16);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
-        }
     }
-    
+
+    if (m_args.index_data_type != OpenGL::DrawCallIndexType::Unknown)
+    {
+        auto index_buffer_ptr = m_index_buffer_reference_ptr->get_payload().buffer_ptr;
+
+        vkgl_assert(m_args.index_data_type == OpenGL::DrawCallIndexType::Unsigned_Int    ||
+                    m_args.index_data_type == OpenGL::DrawCallIndexType::Unsigned_Short);
+
+        in_cmd_buffer_ptr->record_bind_index_buffer(index_buffer_ptr,
+                                                    m_args.index_buffer_offset,
+                                                    (m_args.index_data_type == OpenGL::DrawCallIndexType::Unsigned_Int) ? Anvil::IndexType::UINT32
+                                                                                                                        : Anvil::IndexType::UINT16);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
+    }
+
     if (program_post_link_data_ptr->active_uniforms.size() > 0)
     {vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
     	in_cmd_buffer_ptr->record_bind_descriptor_sets(Anvil::PipelineBindPoint::GRAPHICS,

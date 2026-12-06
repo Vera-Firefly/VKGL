@@ -9,6 +9,7 @@
 #include "OpenGL/frontend/gl_buffer_manager.h"
 #include "OpenGL/utils_enum.h"
 #include <cmath>
+#include "OpenGL/texture_target.h"
 
 OpenGL::GLStateManager::GLStateManager(const IGLLimits*         in_limits_ptr,
                                        IContextObjectManagers*  in_object_managers_ptr,
@@ -753,7 +754,7 @@ GLuint OpenGL::GLStateManager::get_texture_binding(const uint32_t&              
     vkgl_assert(texture_unit_state_ptr != nullptr);
     if (texture_unit_state_ptr != nullptr)
     {
-        switch (in_texture_target)
+        switch (texture_binding_target(in_texture_target))
         {
             case OpenGL::TextureTarget::_1D:                   				result = texture_unit_state_ptr->binding_1d;                   break;
             case OpenGL::TextureTarget::_1D_Array:             				result = texture_unit_state_ptr->binding_1d_array;             break;

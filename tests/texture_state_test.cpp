@@ -1,4 +1,6 @@
 #include "OpenGL/frontend/gl_texture_manager.h"
+#include "OpenGL/texture_target.h"
+#include "OpenGL/converters.h"
 #include <cassert>
 #include <cstdlib>
 #include <cstdio>
@@ -76,8 +78,67 @@ public:
 };
 
 int main() {
+    {
+        const uint64_t values[] = {0, 64, 256, INT32_MAX, uint64_t(INT32_MAX) + 1, UINT64_MAX};
+        const int32_t signed_expected[] = {0, 64, 256, INT32_MAX, INT32_MAX, INT32_MAX};
+        const uint32_t unsigned_expected[] = {0, 64, 256, uint32_t(INT32_MAX), uint32_t(INT32_MAX) + 1, UINT32_MAX};
+        int32_t signed_values[6] = {};
+        uint32_t unsigned_values[6] = {};
+        OpenGL::Converters::convert(OpenGL::GetSetArgumentType::Unsigned_Int64, values, 6,
+            OpenGL::GetSetArgumentType::Int, signed_values);
+        OpenGL::Converters::convert(OpenGL::GetSetArgumentType::Unsigned_Int64, values, 6,
+            OpenGL::GetSetArgumentType::Unsigned_Int, unsigned_values);
+        for (size_t i = 0; i < 6; ++i) {
+            assert(signed_values[i] == signed_expected[i]);
+            assert(unsigned_values[i] == unsigned_expected[i]);
+        }
+    }
     Limits limits;
     auto textures = OpenGL::GLTextureManager::create(&limits);
+    {
+        using namespace OpenGL;
+        GLuint samplers[2] = {};
+        assert(textures->generate_samplers(-1, samplers) == ErrorCode::Invalid_Value);
+        assert(textures->generate_samplers(2, samplers) == ErrorCode::No_Error);
+        assert(samplers[0] && samplers[1] && samplers[0] != samplers[1]);
+        assert(textures->is_sampler(samplers[0]) && !textures->is_sampler(0));
+        assert(textures->bind_sampler(16, samplers[0]) == ErrorCode::Invalid_Value);
+        assert(textures->bind_sampler(0, UINT32_MAX) == ErrorCode::Invalid_Operation);
+        assert(textures->bind_sampler(0, samplers[0]) == ErrorCode::No_Error);
+        assert(textures->bind_sampler(1, samplers[1]) == ErrorCode::No_Error);
+        auto old = textures->capture_sampler(0);
+        assert(old && old->mag_filter == TextureMagFilter::Linear);
+        GLint nearest = GL_NEAREST;
+        assert(textures->sampler_parameter(samplers[0], GL_TEXTURE_MAG_FILTER,
+            GetSetArgumentType::Int, &nearest, true) == ErrorCode::No_Error);
+        auto current = textures->capture_sampler(0);
+        assert(current->mag_filter == TextureMagFilter::Nearest);
+        assert(old->mag_filter == TextureMagFilter::Linear);
+        assert(textures->sampler_parameter(samplers[0], GL_TEXTURE_MAG_FILTER,
+            GetSetArgumentType::Int, &nearest, true) == ErrorCode::No_Error);
+        assert(textures->capture_sampler(0) == current);
+        assert(textures->capture_sampler(1)->mag_filter == TextureMagFilter::Linear);
+        GLint invalid = GL_REPEAT;
+        assert(textures->sampler_parameter(samplers[0], GL_TEXTURE_MAG_FILTER,
+            GetSetArgumentType::Int, &invalid, true) == ErrorCode::Invalid_Enum);
+        assert(textures->capture_sampler(0) == current);
+        GLfloat max_lod = 0.0f;
+        assert(textures->sampler_parameter(samplers[0], GL_TEXTURE_MAX_LOD,
+            GetSetArgumentType::Float, &max_lod, true) == ErrorCode::No_Error);
+        auto lod_state = textures->capture_sampler(0);
+        assert(textures->sampler_parameter(samplers[0], GL_TEXTURE_MAX_LOD,
+            GetSetArgumentType::Float, &max_lod, true) == ErrorCode::No_Error);
+        assert(textures->capture_sampler(0) == lod_state);
+        GLint queried = -1;
+        assert(textures->sampler_parameter(samplers[0], GL_TEXTURE_MAX_LOD,
+            GetSetArgumentType::Int, &queried, false) == ErrorCode::No_Error && queried == 0);
+        assert(textures->delete_samplers(1, samplers) == ErrorCode::No_Error);
+        assert(!textures->capture_sampler(0) && textures->get_bound_sampler(0) == 0);
+        assert(!textures->is_sampler(samplers[0]));
+        assert(current->mag_filter == TextureMagFilter::Nearest);
+        assert(textures->bind_sampler(1, 0) == ErrorCode::No_Error && !textures->capture_sampler(1));
+        assert(textures->delete_samplers(2, samplers) == ErrorCode::No_Error);
+    }
     GLuint id;
     assert(textures && textures->generate_ids(1, &id));
     assert(textures->mark_id_as_alive(id));
@@ -110,6 +171,7 @@ int main() {
                                    OpenGL::GetSetArgumentType::Float, &bias);
     auto bias_changed = reference();
     assert(bias_changed->get_payload().time_marker != changed->get_payload().time_marker);
+    textures->set_texture_mip_properties(id, 4, OpenGL::InternalFormat::RGBA8, 1, 1, 1, 0, 1, false);
     set(OpenGL::TextureProperty::Texture_Max_Level, 3);
     auto max_changed = reference();
     set(OpenGL::TextureProperty::Texture_Max_Level, 3);
@@ -117,5 +179,106 @@ int main() {
     assert(max_repeat->get_payload().time_marker == max_changed->get_payload().time_marker);
     const std::vector<OpenGL::TextureMipStateUniquePtr>* mips = nullptr;
     assert(textures->get_texture_mip_state_ptr(id, &max_changed->get_payload().time_marker, nullptr, &mips));
-    assert(mips && mips->size() == 4);
+    assert(mips && mips->size() > 4 && mips->at(4)->width == 1);
+    textures->set_texture_mip_properties(id, 5, OpenGL::InternalFormat::RGBA8, 0, 0, 1, 0, 1, false);
+    assert(textures->get_texture_mip_state_ptr(id, nullptr, nullptr, &mips));
+    assert(mips->at(5)->width == 0 && mips->at(5)->height == 0);
+
+    GLuint cube;
+    assert(textures->generate_ids(1, &cube) && textures->mark_id_as_alive(cube));
+    textures->on_texture_bound_to_target(cube, OpenGL::TextureTarget::Cube_Map);
+    for (uint32_t face = 0; face < 6; ++face)
+        textures->set_texture_mip_properties(cube, 0, OpenGL::InternalFormat::RGBA8, 16, 16, 1, 0, 1, false, face);
+    auto cube_snapshot = textures->acquire_current_latest_snapshot_reference(cube);
+    textures->set_texture_mip_properties(cube, 0, OpenGL::InternalFormat::RGBA8, 8, 8, 1, 0, 1, false, 2);
+    for (uint32_t face = 0; face < 6; ++face) {
+        uint32_t layers = 0;
+        assert(textures->get_texture_mip_state_ptr(cube, nullptr, &layers, &mips, face));
+        assert(layers == 6 && mips->at(0)->width == (face == 2 ? 8 : 16));
+        assert(textures->get_texture_mip_state_ptr(cube, &cube_snapshot->get_payload().time_marker, nullptr, &mips, face));
+        assert(mips->at(0)->width == 16);
+    }
+    assert(OpenGL::cube_face_layer(OpenGL::TextureTarget::Cube_Map_Positive_X) == 0);
+    assert(OpenGL::cube_face_layer(OpenGL::TextureTarget::Cube_Map_Negative_Z) == 5);
+    assert(OpenGL::texture_binding_target(OpenGL::TextureTarget::Cube_Map_Positive_Y) == OpenGL::TextureTarget::Cube_Map);
+    assert(OpenGL::texture_binding_target(OpenGL::TextureTarget::_2D) == OpenGL::TextureTarget::_2D);
+
+    {
+        std::vector<OpenGL::UniformResource> resources(7);
+        for (auto& resource : resources) {
+            resource.binding = UINT32_MAX;
+            resource.is_sampler = false;
+        }
+        resources[0].binding = 2;
+        resources[0].buffer_blocks.resize(2);
+        resources[0].buffer_blocks[0].snapshot = std::make_shared<OpenGL::UniformBufferSnapshot>();
+        resources[0].buffer_blocks[0].snapshot->bytes = {1, 2, 3};
+        resources[0].buffer_blocks[1].snapshot = std::make_shared<OpenGL::UniformBufferSnapshot>();
+        resources[0].buffer_blocks[1].snapshot->bytes = {4, 5};
+        resources[1].binding = 5;
+        resources[1].is_sampler = true;
+        resources[1].samplers.resize(2);
+        resources[1].samplers[0].texture_unit = 3;
+        resources[1].samplers[1].texture_unit = 1;
+        resources[2].is_sampler = true;
+        resources[2].samplers.resize(1);
+        resources[2].samplers[0].texture_unit = 99;
+        resources[3].binding = 7;
+        resources[3].buffer_blocks.resize(1);
+        resources[3].buffer_blocks[0].snapshot = resources[0].buffer_blocks[0].snapshot;
+        resources[4].binding = 8;
+        resources[4].is_sampler = true;
+        resources[4].samplers.resize(1);
+        resources[4].samplers[0].target = OpenGL::TextureTarget::Cube_Map;
+        resources[4].samplers[0].texture_unit = 2;
+        resources[5].binding = 9;
+        resources[6].binding = 10;
+        resources[6].is_sampler = true;
+
+        const OpenGL::GLPayload payload(0, {}, {});
+        std::weak_ptr<OpenGL::UniformBufferSnapshot> retained = resources[0].buffer_blocks[0].snapshot;
+        OpenGL::GLContextStateBindingReferences draw(payload, payload);
+        std::vector<uint32_t> units, bindings;
+        std::vector<OpenGL::TextureTarget> targets;
+        auto capture = [&](OpenGL::TextureUnit unit, uint32_t binding, OpenGL::TextureTarget target) {
+            targets.push_back(target);
+            units.push_back(unit);
+            bindings.push_back(binding);
+            return reference();
+        };
+        assert(draw.capture_uniform_resources(resources, capture));
+        assert((targets == std::vector<OpenGL::TextureTarget>{OpenGL::TextureTarget::_2D, OpenGL::TextureTarget::_2D, OpenGL::TextureTarget::Cube_Map}));
+        assert((units == std::vector<uint32_t>{3, 1, 2}));
+        assert((bindings == std::vector<uint32_t>{5, 5, 8}));
+        assert(draw.sampled_textures.size() == 3 && draw.uniform_snapshots.size() == 3);
+        const size_t offsets[] = {0, 0, 0, 2, 2, 3, 3};
+        const size_t counts[] = {2, 2, 0, 1, 1, 0, 0};
+        for (size_t i = 0; i < resources.size(); ++i) {
+            assert(draw.uniform_resource_ranges[i].offset == offsets[i]);
+            assert(draw.uniform_resource_ranges[i].count == counts[i]);
+        }
+        const auto texture_marker = draw.sampled_textures[0]->get_payload().time_marker;
+        set(OpenGL::TextureProperty::Texture_Mag_Filter, GL_LINEAR);
+        assert(textures->get_texture_state_ptr(id, &texture_marker, &old_state));
+        assert(old_state->mag_filter == OpenGL::TextureMagFilter::Nearest);
+        resources[0].buffer_blocks[0].snapshot = std::make_shared<OpenGL::UniformBufferSnapshot>();
+        assert((draw.uniform_snapshots[0]->bytes == std::vector<uint8_t>{1, 2, 3}));
+        assert(draw.uniform_snapshots[0] == draw.uniform_snapshots[2]);
+        resources.clear();
+        assert(!retained.expired());
+        assert(draw.capture_uniform_resources(resources, capture));
+        assert(retained.expired());
+        assert(draw.sampled_textures.empty() && draw.uniform_snapshots.empty() && draw.uniform_resource_ranges.empty());
+
+        resources.resize(1);
+        resources[0].binding = 0;
+        resources[0].is_sampler = true;
+        resources[0].samplers.resize(2);
+        size_t attempts = 0;
+        assert(!draw.capture_uniform_resources(resources, [&](OpenGL::TextureUnit, uint32_t, OpenGL::TextureTarget) -> OpenGL::GLTextureReferenceUniquePtr {
+            ++attempts;
+            return attempts == 1 ? reference() : nullptr;
+        }));
+        assert(attempts == 2 && draw.sampled_textures.size() == 1);
+    }
 }

@@ -36,7 +36,7 @@ namespace OpenGL
         bool get_texture_mip_state_ptr(const GLuint&                     in_id,
                                   		const OpenGL::TimeMarker*         in_opt_time_marker_ptr,
                                   		uint32_t*         					out_n_layers_ptr,
-                                  		const std::vector<TextureMipStateUniquePtr>** out_states_ptr) const;
+                                        const std::vector<TextureMipStateUniquePtr>** out_states_ptr, uint32_t in_layer = UINT32_MAX) const;
         void set_texture_parameter      (const GLuint&                       in_id,
                                          const OpenGL::TextureProperty&      in_property,
                                          const OpenGL::GetSetArgumentType&   in_arg_type,
@@ -49,7 +49,18 @@ namespace OpenGL
                                          const uint32_t&                     in_depth,
                                          const int32_t&                      in_border,
                                          const uint32_t&                     in_n_samples,
-                                         const bool&                         in_fixed_sample_locations);
+                                         const bool&                         in_fixed_sample_locations, uint32_t in_layer = 0);
+
+        ErrorCode generate_samplers(GLsizei count, GLuint* ids);
+        ErrorCode delete_samplers(GLsizei count, const GLuint* ids);
+        bool is_sampler(GLuint id) const;
+        ErrorCode bind_sampler(GLuint unit, GLuint id);
+        GLuint get_bound_sampler(GLuint unit) const;
+        std::shared_ptr<const TextureState> capture_sampler(GLuint unit) const;
+        ErrorCode sampler_parameter(GLuint id, GLenum pname, GetSetArgumentType type, void* values, bool write);
+
+        void set_texture_buffer(GLuint texture, InternalFormat format, GLBufferReferenceUniquePtr buffer);
+        void get_texture_buffer(GLuint texture, const TimeMarker* time, const GLBufferReference** buffer, InternalFormat* format) const;
 
         void on_texture_bound_to_target(const GLuint&                in_id,
                                         const OpenGL::TextureTarget& in_target);
@@ -76,6 +87,8 @@ namespace OpenGL
             std::map<LayerIndex, MipsUniquePtr> layer_data;
             TextureStateUniquePtr               state_ptr;
             OpenGL::TextureTarget               texture_target;
+            GLBufferReferenceUniquePtr buffer_reference;
+            InternalFormat buffer_format = InternalFormat::Unknown;
 
             void set_from_texture_ptr(const Texture* in_texture_ptr);
 
@@ -92,6 +105,10 @@ namespace OpenGL
                                        const OpenGL::TimeMarker* in_opt_time_marker_ptr) const;
         Texture*       get_texture_ptr(const GLuint&             in_id,
                                        const OpenGL::TimeMarker* in_opt_time_marker_ptr);
+
+        std::unordered_map<GLuint, std::shared_ptr<const TextureState>> m_samplers;
+        std::unordered_map<GLuint, GLuint> m_sampler_bindings;
+        GLuint m_next_sampler = 1;
 
         /* Private variables */
         const IGLLimits* const                                                  m_limits_ptr;

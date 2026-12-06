@@ -27,7 +27,8 @@ OpenGL::GLTextureManager::Texture::Texture()
         vkgl_assert(layer_data[0] != nullptr);
         
     	{
-            layer_data.at(0)->resize(state_ptr->max_level + 1);
+            // GL_MAX_LEVEL limits sampling; image dimensions use at most 32 mip levels.
+            layer_data.at(0)->resize(32);
             
             for (auto& current_texture_mip_state_ptr : *layer_data.at(0) )
             {
@@ -64,6 +65,8 @@ OpenGL::GLTextureManager::Texture& OpenGL::GLTextureManager::Texture::operator=(
 void OpenGL::GLTextureManager::Texture::set_from_texture_ptr(const Texture* in_texture_ptr)
 {
     texture_target = in_texture_ptr->texture_target;
+    buffer_reference = in_texture_ptr->buffer_reference ? in_texture_ptr->buffer_reference->clone() : GLBufferReferenceUniquePtr(nullptr, [](GLBufferReference* p) { delete p; });
+    buffer_format = in_texture_ptr->buffer_format;
 
 	if (in_texture_ptr->state_ptr == nullptr)
     {
@@ -366,7 +369,7 @@ bool OpenGL::GLTextureManager::get_texture_state_ptr(const GLuint&              
 bool OpenGL::GLTextureManager::get_texture_mip_state_ptr(const GLuint&                     in_id,
                                                        const OpenGL::TimeMarker*         in_opt_time_marker_ptr,
                                                        uint32_t*         					out_n_layers_ptr,
-                                                       const std::vector<TextureMipStateUniquePtr>** out_states_ptr) const
+                                                       const std::vector<TextureMipStateUniquePtr>** out_states_ptr, uint32_t in_layer) const
 {
     auto texture_ptr = get_texture_ptr(in_id,
                                      in_opt_time_marker_ptr);
@@ -382,7 +385,13 @@ bool OpenGL::GLTextureManager::get_texture_mip_state_ptr(const GLuint&          
         
         if (out_states_ptr != 0)
         {
-            *out_states_ptr = texture_ptr->layer_data.at(0).get();
+            auto layer = texture_ptr->layer_data.find(in_layer == UINT32_MAX ? 0 : in_layer);
+            if (in_layer == UINT32_MAX && texture_ptr->texture_target == TextureTarget::Cube_Map) {
+                for (auto candidate = texture_ptr->layer_data.begin(); candidate != texture_ptr->layer_data.end(); ++candidate)
+                    if (candidate->second && !candidate->second->empty() && candidate->second->at(0)->width) { layer = candidate; break; }
+            }
+            if (layer == texture_ptr->layer_data.end() || !layer->second) return false;
+            *out_states_ptr = layer->second.get();
         }
         
         result         = true;
@@ -425,6 +434,15 @@ void OpenGL::GLTextureManager::on_texture_bound_to_target(const GLuint&         
         if (texture_props_ptr->texture_target == OpenGL::TextureTarget::Unknown)
         {
             texture_props_ptr->texture_target = in_target;
+            if (in_target == TextureTarget::Cube_Map) {
+                for (uint32_t layer = 1; layer < 6; ++layer) {
+                    auto& mips = texture_props_ptr->layer_data[layer];
+                    mips.reset(new std::vector<TextureMipStateUniquePtr>());
+                    for (size_t mip = 0; mip < texture_props_ptr->layer_data.at(0)->size(); ++mip)
+                        mips->emplace_back(new TextureMipState(*texture_props_ptr->layer_data.at(0)->at(mip)));
+                }
+                texture_props_ptr->layer_data[6].reset();
+            }
 
             update_last_modified_time(in_id);
         }
@@ -517,30 +535,6 @@ void OpenGL::GLTextureManager::set_texture_parameter(const GLuint&              
 
         if (changed)
         {
-            {
-            	if (in_property == OpenGL::TextureProperty::Texture_Max_Level)
-            	{
-                    texture_props_ptr->layer_data.at(0)->resize(texture_props_ptr->state_ptr->max_level + 1);
-                    
-                    for (auto& current_texture_mip_state_ptr : *texture_props_ptr->layer_data.at(0) )
-                    {
-                        if (current_texture_mip_state_ptr == nullptr)
-                        {
-                            TextureMipStateUniquePtr new_texture_mip_state_ptr
-                            	(new OpenGL::TextureMipState(OpenGL::InternalFormat::Unknown,
-                                                                0,
-                                                                0,
-                                                                0,
-                                                                0,
-                                                                false)
-                            	);
-                        	
-                        	current_texture_mip_state_ptr = std::move(new_texture_mip_state_ptr);
-                    	}
-                	}
-            	}
-            }
-            
             update_last_modified_time(in_id);
         }
     }
@@ -557,7 +551,7 @@ void OpenGL::GLTextureManager::set_texture_mip_properties(const GLuint&         
                                                           const uint32_t&               in_depth,
                                                           const int32_t&                in_border,
                                                           const uint32_t&               in_n_samples,
-                                                          const bool&                   in_fixed_sample_locations)
+                                                          const bool&                   in_fixed_sample_locations, uint32_t in_layer)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
@@ -574,6 +568,7 @@ void OpenGL::GLTextureManager::set_texture_mip_properties(const GLuint&         
             goto end;
         }
 
+        if (texture_props_ptr->texture_target == TextureTarget::Cube_Map) n_layers = 6;
         if (OpenGL::Utils::is_texture_target_arrayed(texture_props_ptr->texture_target) )
         {
             /* Determine index of the layer whose mip storage is being specified */
@@ -610,7 +605,7 @@ void OpenGL::GLTextureManager::set_texture_mip_properties(const GLuint&         
         {
             vkgl_assert(n_layers > 0);
         	
-        	while (texture_props_ptr->layer_data.rbegin()->first != 0)
+            while (texture_props_ptr->layer_data.rbegin()->first != 0 && texture_props_ptr->texture_target != TextureTarget::Cube_Map)
         	{
         		texture_props_ptr->layer_data.erase(texture_props_ptr->layer_data.rbegin()->first);
         	}
@@ -619,15 +614,15 @@ void OpenGL::GLTextureManager::set_texture_mip_properties(const GLuint&         
         }
         
         vkgl_assert(texture_props_ptr->layer_data.size()              > 0);
-        vkgl_assert(texture_props_ptr->layer_data.at(0)->size() > static_cast<size_t>(in_level) );
+        vkgl_assert(texture_props_ptr->layer_data.at(in_layer)->size() > static_cast<size_t>(in_level) );
         
         {
             bool is_redundant_call = false;
 
-            vkgl_assert(texture_props_ptr->layer_data.at(0) != nullptr)
-            if (texture_props_ptr->layer_data.at(0) != nullptr)
+            vkgl_assert(texture_props_ptr->layer_data.at(in_layer) != nullptr)
+            if (texture_props_ptr->layer_data.at(in_layer) != nullptr)
             {
-                const auto& existing_mip_state_ptr = texture_props_ptr->layer_data.at(0)->at(in_level);
+                const auto& existing_mip_state_ptr = texture_props_ptr->layer_data.at(in_layer)->at(in_level);
 
                 is_redundant_call = (existing_mip_state_ptr->internal_format        == in_internalformat         &&
                                      existing_mip_state_ptr->width                  == in_width                  &&
@@ -637,9 +632,9 @@ void OpenGL::GLTextureManager::set_texture_mip_properties(const GLuint&         
                                      existing_mip_state_ptr->fixed_sample_locations == in_fixed_sample_locations);
             }
 
-            if (texture_props_ptr->layer_data.at(0) != nullptr)
+            if (texture_props_ptr->layer_data.at(in_layer) != nullptr)
             {
-                const auto& existing_mip_state_ptr = texture_props_ptr->layer_data.at(0)->at(in_level);
+                const auto& existing_mip_state_ptr = texture_props_ptr->layer_data.at(in_layer)->at(in_level);
 
                 existing_mip_state_ptr->internal_format        = in_internalformat,
                 existing_mip_state_ptr->width                  = in_width;
@@ -660,3 +655,130 @@ end:
     ;
 }
 
+
+void OpenGL::GLTextureManager::set_texture_buffer(GLuint texture, InternalFormat format, GLBufferReferenceUniquePtr buffer) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto* value = get_texture_ptr(texture, nullptr);
+    value->buffer_format = format;
+    value->buffer_reference = std::move(buffer);
+    update_last_modified_time(texture);
+}
+void OpenGL::GLTextureManager::get_texture_buffer(GLuint texture, const TimeMarker* time, const GLBufferReference** buffer, InternalFormat* format) const {
+    const auto* value = get_texture_ptr(texture, time);
+    *buffer = value->buffer_reference.get();
+    *format = value->buffer_format;
+}
+
+OpenGL::ErrorCode OpenGL::GLTextureManager::generate_samplers(GLsizei count, GLuint* ids) {
+    if (count < 0) return ErrorCode::Invalid_Value;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (GLsizei i = 0; i < count; ++i) {
+        while (!m_next_sampler || m_samplers.count(m_next_sampler)) ++m_next_sampler;
+        ids[i] = m_next_sampler++;
+        m_samplers.emplace(ids[i], std::make_shared<TextureState>(TextureMinFilter::Nearest_Mipmap_Linear,
+            TextureWrapMode::Repeat, TextureWrapMode::Repeat, TextureWrapMode::Repeat));
+    }
+    return ErrorCode::No_Error;
+}
+
+OpenGL::ErrorCode OpenGL::GLTextureManager::delete_samplers(GLsizei count, const GLuint* ids) {
+    if (count < 0) return ErrorCode::Invalid_Value;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (GLsizei i = 0; i < count; ++i) {
+        m_samplers.erase(ids[i]);
+        for (auto& binding : m_sampler_bindings)
+            if (binding.second == ids[i]) binding.second = 0;
+    }
+    return ErrorCode::No_Error;
+}
+
+bool OpenGL::GLTextureManager::is_sampler(GLuint id) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_samplers.count(id) != 0;
+}
+
+OpenGL::ErrorCode OpenGL::GLTextureManager::bind_sampler(GLuint unit, GLuint id) {
+    if (unit >= m_limits_ptr->get_max_combined_texture_image_units()) return ErrorCode::Invalid_Value;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (id && !m_samplers.count(id)) return ErrorCode::Invalid_Operation;
+    m_sampler_bindings[unit] = id;
+    return ErrorCode::No_Error;
+}
+
+GLuint OpenGL::GLTextureManager::get_bound_sampler(GLuint unit) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto it = m_sampler_bindings.find(unit);
+    return it == m_sampler_bindings.end() ? 0 : it->second;
+}
+
+std::shared_ptr<const OpenGL::TextureState> OpenGL::GLTextureManager::capture_sampler(GLuint unit) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto binding = m_sampler_bindings.find(unit);
+    if (binding == m_sampler_bindings.end() || !binding->second) return {};
+    return m_samplers.at(binding->second);
+}
+
+OpenGL::ErrorCode OpenGL::GLTextureManager::sampler_parameter(GLuint id, GLenum pname,
+    GetSetArgumentType type, void* values, bool write) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto it = m_samplers.find(id);
+    if (it == m_samplers.end()) return ErrorCode::Invalid_Operation;
+    auto state = *it->second;
+    bool changed = false;
+    auto assign = [&](auto& field, auto value) {
+        if (field != value) {
+            field = value;
+            changed = true;
+        }
+    };
+    GLint value = 0;
+    if (write) Converters::convert(type, values, 1, GetSetArgumentType::Int, &value);
+    auto scalar = [&](float& field) {
+        if (write) {
+            float next = field;
+            Converters::convert(type, values, 1, GetSetArgumentType::Float, &next);
+            assign(field, next);
+        }
+        else Converters::convert(GetSetArgumentType::Float, &field, 1, type, values);
+    };
+    switch (pname) {
+        case GL_TEXTURE_MAG_FILTER:
+            if (write && value != GL_NEAREST && value != GL_LINEAR) return ErrorCode::Invalid_Enum;
+            if (write) assign(state.mag_filter, Utils::get_texture_mag_filter_for_gl_enum(value));
+            else value = Utils::get_gl_enum_for_texture_mag_filter(state.mag_filter);
+            break;
+        case GL_TEXTURE_MIN_FILTER:
+            if (write && value != GL_NEAREST && value != GL_LINEAR && value != GL_NEAREST_MIPMAP_NEAREST &&
+                value != GL_NEAREST_MIPMAP_LINEAR && value != GL_LINEAR_MIPMAP_NEAREST && value != GL_LINEAR_MIPMAP_LINEAR)
+                return ErrorCode::Invalid_Enum;
+            if (write) assign(state.min_filter, Utils::get_texture_min_filter_for_gl_enum(value));
+            else value = Utils::get_gl_enum_for_texture_min_filter(state.min_filter);
+            break;
+        case GL_TEXTURE_WRAP_S: case GL_TEXTURE_WRAP_T: case GL_TEXTURE_WRAP_R: {
+            if (write && value != GL_REPEAT && value != GL_MIRRORED_REPEAT && value != GL_CLAMP_TO_EDGE &&
+                value != GL_CLAMP_TO_BORDER) return ErrorCode::Invalid_Enum;
+            auto& field = pname == GL_TEXTURE_WRAP_S ? state.wrap_s : pname == GL_TEXTURE_WRAP_T ? state.wrap_t : state.wrap_r;
+            if (write) assign(field, Utils::get_texture_wrap_mode_for_gl_enum(value));
+            else value = Utils::get_gl_enum_for_texture_wrap_mode(field);
+            break;
+        }
+        case GL_TEXTURE_COMPARE_MODE:
+            if (write && value != GL_NONE && value != GL_COMPARE_REF_TO_TEXTURE) return ErrorCode::Invalid_Enum;
+            if (write) assign(state.compare_mode, Utils::get_texture_compare_mode_for_gl_enum(value));
+            else value = Utils::get_gl_enum_for_texture_compare_mode(state.compare_mode);
+            break;
+        case GL_TEXTURE_COMPARE_FUNC:
+            if (write && (value < GL_NEVER || value > GL_ALWAYS)) return ErrorCode::Invalid_Enum;
+            if (write) assign(state.compare_function, Utils::get_texture_compare_function_for_gl_enum(value));
+            else value = Utils::get_gl_enum_for_texture_compare_function(state.compare_function);
+            break;
+        case GL_TEXTURE_MIN_LOD: scalar(state.min_lod); break;
+        case GL_TEXTURE_MAX_LOD: scalar(state.max_lod); break;
+        case GL_TEXTURE_LOD_BIAS: scalar(state.lod_bias); break;
+        default: return ErrorCode::Invalid_Enum;
+    }
+    if (write && changed) it->second = std::make_shared<TextureState>(state);
+    else if (!write && pname != GL_TEXTURE_MIN_LOD && pname != GL_TEXTURE_MAX_LOD && pname != GL_TEXTURE_LOD_BIAS)
+        Converters::convert(GetSetArgumentType::Int, &value, 1, type, values);
+    return ErrorCode::No_Error;
+}

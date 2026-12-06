@@ -423,6 +423,7 @@ Anvil::ImageUniquePtr OpenGL::VKImageManager::create_vk_image(const GLuint&     
     Anvil::SampleCountFlagBits 		sample_count 		= Anvil::SampleCountFlagBits::_1_BIT;
     Anvil::ImageTiling 				tiliing_flag 				= Anvil::ImageTiling::UNKNOWN;
     Anvil::ImageType				vk_image_type			= Anvil::ImageType::_2D; /* TODO */
+    bool cube = false;
     Anvil::ImageUsageFlags    		usage_flags           = Anvil::ImageUsageFlagBits::NONE;
     
     {
@@ -450,6 +451,7 @@ Anvil::ImageUniquePtr OpenGL::VKImageManager::create_vk_image(const GLuint&     
                 vkgl_assert(texture_state_ptr 		!= nullptr);
             }
             
+            cube = texture_target == TextureTarget::Cube_Map;
             gl_internal_format = texture_mip_states_ptr->at(0)->internal_format;
             width 				= texture_mip_states_ptr->at(0)->width;
             height 				= texture_mip_states_ptr->at(0)->height;
@@ -525,7 +527,7 @@ Anvil::ImageUniquePtr OpenGL::VKImageManager::create_vk_image(const GLuint&     
                                                             Anvil::SharingMode::EXCLUSIVE,                /* in_sharing_mode */
                                                             (n_mipmaps > 1 ? true
                                                             				: false),                              /* in_use_full_mipmap_chain */
-                                                            Anvil::ImageCreateFlagBits::NONE,           /* in_create_flags */
+                                                            cube ? Anvil::ImageCreateFlagBits::CUBE_COMPATIBLE_BIT : Anvil::ImageCreateFlagBits::NONE, /* in_create_flags */
                                                             Anvil::ImageLayout::UNDEFINED,    /* in_post_alloc_image_layout */
                                                             nullptr);								/* in_opt_mipmaps_ptr */
 
@@ -606,7 +608,10 @@ Anvil::ImageViewUniquePtr OpenGL::VKImageManager::create_vk_image_view(const GLu
             default: return Anvil::ComponentSwizzle::IDENTITY;
         }
     };
-    create_info_ptr = Anvil::ImageViewCreateInfo::create_2D(device_ptr,
+    const bool cube = in_image_ptr->get_create_info_ptr()->get_n_layers() == 6 &&
+        (in_image_ptr->get_create_info_ptr()->get_create_flags() & Anvil::ImageCreateFlagBits::CUBE_COMPATIBLE_BIT) != 0;
+    const auto create_view = cube ? &Anvil::ImageViewCreateInfo::create_cube_map : &Anvil::ImageViewCreateInfo::create_2D;
+    create_info_ptr = create_view(device_ptr,
                                                              in_image_ptr,
                                                              0,                 /*in_n_base_layer*/
                                                              base_level,
@@ -658,24 +663,29 @@ Anvil::SamplerUniquePtr OpenGL::VKImageManager::create_vk_sampler(const GLuint& 
         vkgl_assert(texture_state_ptr 		!= nullptr);
     }
     
+    return create_vk_sampler(*texture_state_ptr);
+}
+
+Anvil::SamplerUniquePtr OpenGL::VKImageManager::create_vk_sampler(const TextureState& state)
+{
     Anvil::SamplerCreateInfoUniquePtr create_info_ptr;
     auto                             device_ptr            = m_backend_ptr->get_device_ptr();
     Anvil::SamplerUniquePtr           result_ptr;
 	
     create_info_ptr = Anvil::SamplerCreateInfo::create(device_ptr,
-                                                 OpenGL::VKUtils::get_anvil_filter_for_mag_filter			(texture_state_ptr->mag_filter),
-                                                 OpenGL::VKUtils::get_anvil_filter_for_min_filter			(texture_state_ptr->min_filter),
-                                                 OpenGL::VKUtils::get_anvil_mipmap_mode_for_min_filter(texture_state_ptr->min_filter),
-                                                 OpenGL::VKUtils::get_anvil_sampler_address_mode_for_texture_wrap_mode(texture_state_ptr->wrap_s),
-                                                 OpenGL::VKUtils::get_anvil_sampler_address_mode_for_texture_wrap_mode(texture_state_ptr->wrap_t),
-                                                 OpenGL::VKUtils::get_anvil_sampler_address_mode_for_texture_wrap_mode(texture_state_ptr->wrap_r),
-                                                 texture_state_ptr->lod_bias,
+                                                 OpenGL::VKUtils::get_anvil_filter_for_mag_filter			(state.mag_filter),
+                                                 OpenGL::VKUtils::get_anvil_filter_for_min_filter			(state.min_filter),
+                                                 OpenGL::VKUtils::get_anvil_mipmap_mode_for_min_filter(state.min_filter),
+                                                 OpenGL::VKUtils::get_anvil_sampler_address_mode_for_texture_wrap_mode(state.wrap_s),
+                                                 OpenGL::VKUtils::get_anvil_sampler_address_mode_for_texture_wrap_mode(state.wrap_t),
+                                                 OpenGL::VKUtils::get_anvil_sampler_address_mode_for_texture_wrap_mode(state.wrap_r),
+                                                 state.lod_bias,
                                                  0.0,				/*max_anisotropy*/
-                                                 texture_state_ptr->compare_mode == OpenGL::TextureCompareMode::None ? false : true,
-                                                 OpenGL::VKUtils::get_anvil_compare_op_for_compare_function(texture_state_ptr->compare_function),
-                                                 texture_state_ptr->min_lod,
-                                                 texture_state_ptr->max_lod,
-                                                 texture_state_ptr->border_color[0] == 0.0 ? Anvil::BorderColor::FLOAT_OPAQUE_BLACK : Anvil::BorderColor::FLOAT_OPAQUE_WHITE,
+                                                 state.compare_mode == OpenGL::TextureCompareMode::None ? false : true,
+                                                 OpenGL::VKUtils::get_anvil_compare_op_for_compare_function(state.compare_function),
+                                                 state.min_lod,
+                                                 state.max_lod,
+                                                 state.border_color[0] == 0.0 ? Anvil::BorderColor::FLOAT_OPAQUE_BLACK : Anvil::BorderColor::FLOAT_OPAQUE_WHITE,
                                                  false,				/*use_unnormalized_coordinates*/
                                                  Anvil::MTSafety::INHERIT_FROM_PARENT_DEVICE);
 
@@ -683,13 +693,6 @@ Anvil::SamplerUniquePtr OpenGL::VKImageManager::create_vk_sampler(const GLuint& 
 
     result_ptr = Anvil::Sampler::create(std::move(create_info_ptr) );
     vkgl_assert(result_ptr != nullptr);
-
-    #if defined(_DEBUG)
-    {
-        if (result_ptr) result_ptr->set_name_formatted("GL texture %d",
-                                       in_id);
-    }
-    #endif
 
     return result_ptr;
 }
@@ -803,3 +806,30 @@ void OpenGL::VKImageManager::on_reference_destroyed(ImageData*                in
     }
 }
 
+
+std::shared_ptr<Anvil::Sampler> OpenGL::VKImageManager::get_sampler(const std::shared_ptr<const TextureState>& state) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_samplers.find(state.get());
+    if (it != m_samplers.end() && it->second.state.lock() == state) return it->second.sampler;
+    for (auto old = m_samplers.begin(); old != m_samplers.end();) {
+        if (old->second.state.expired()) old = m_samplers.erase(old);
+        else ++old;
+    }
+    auto sampler = std::shared_ptr<Anvil::Sampler>(create_vk_sampler(*state).release());
+    m_samplers[state.get()] = {state, sampler};
+    return sampler;
+}
+
+Anvil::ImageView* OpenGL::VKImageManager::get_sampling_view(const VKImageReference* image, const TextureState& sampler) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto& payload = image->get_payload();
+    auto& props = *m_images.at({payload.id, payload.frontend_object_creation_time_marker})->image_map.at(payload.backend_image_creation_time_marker);
+    const bool mipmapped = sampler.min_filter != TextureMinFilter::Nearest && sampler.min_filter != TextureMinFilter::Linear;
+    auto& view = props.sampling_views[mipmapped];
+    if (!view) {
+        auto state = props.texture_state;
+        state.min_filter = sampler.min_filter;
+        view = create_vk_image_view(payload.id, props.image_ptr.get(), &state);
+    }
+    return view.get();
+}

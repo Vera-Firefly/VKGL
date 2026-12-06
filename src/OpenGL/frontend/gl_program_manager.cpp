@@ -562,7 +562,7 @@ bool OpenGL::GLProgramManager::get_active_uniform_block_property(const GLuint&  
         goto end;
     }
 
-    if (post_link_data_ptr->active_uniform_blocks.size() < in_uniform_block_index)
+    if (in_uniform_block_index >= post_link_data_ptr->active_uniform_blocks.size())
     {
         vkgl_assert(post_link_data_ptr->active_uniform_blocks.size() >= in_uniform_block_index);
 
@@ -573,7 +573,14 @@ bool OpenGL::GLProgramManager::get_active_uniform_block_property(const GLuint&  
 
     switch (in_pname)
     {
-        case OpenGL::UniformBlockProperty::Binding:                       src_data_type = OpenGL::GetSetArgumentType::Unsigned_Int; src_data_ptr = &ub_ptr->binding_point;    break;
+        case OpenGL::UniformBlockProperty::Binding:
+        {
+            const auto binding = program_ptr->ub_index_to_ub_binding.find(in_uniform_block_index);
+            helper_data.uint32 = binding == program_ptr->ub_index_to_ub_binding.end() ? 0 : binding->second;
+            src_data_type = OpenGL::GetSetArgumentType::Unsigned_Int;
+            src_data_ptr = &helper_data.uint32;
+            break;
+        }
         case OpenGL::UniformBlockProperty::Block_Data_Size:               src_data_type = OpenGL::GetSetArgumentType::Unsigned_Int; src_data_ptr = &ub_ptr->data_size;        break;
         case OpenGL::UniformBlockProperty::Referenced_By_Fragment_Shader: src_data_type = OpenGL::GetSetArgumentType::Boolean;      src_data_ptr = &ub_ptr->referenced_by_fs; break;
         case OpenGL::UniformBlockProperty::Referenced_By_Geometry_Shader: src_data_type = OpenGL::GetSetArgumentType::Boolean;      src_data_ptr = &ub_ptr->referenced_by_gs; break;

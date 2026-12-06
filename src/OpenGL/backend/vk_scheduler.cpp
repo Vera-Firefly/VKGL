@@ -316,6 +316,11 @@ void OpenGL::VKScheduler::process_command(OpenGL::CommandBaseUniquePtr in_comman
                 std::default_delete<OpenGL::IVKFrameGraphNode>()));
             break;
         }
+        case OpenGL::CommandType::DELETE_BUFFER: {
+            const auto* command = static_cast<DeleteBufferCommand*>(in_command_ptr.get());
+            m_backend_ptr->get_buffer_manager_ptr()->destroy_object(command->id, command->creation_time);
+            break;
+        }
         case OpenGL::CommandType::BUFFER_DATA:                 process_buffer_data_command                (std::move(in_command_ptr) );                                                   break;
         case OpenGL::CommandType::BUFFER_SUB_DATA:             process_buffer_sub_data_command            (std::move(in_command_ptr) );                                                   break;
         case OpenGL::CommandType::CLEAR:                       process_clear_command                      (dynamic_cast<OpenGL::ClearCommand*>                  (in_command_ptr.get() )); break;

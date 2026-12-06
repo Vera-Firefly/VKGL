@@ -28,6 +28,7 @@ namespace OpenGL { namespace VKNodes {
             for (const auto& copy : m_copies)
                 for (const auto& other : next.m_copies)
                     if (copy.image_subresource.mip_level == other.image_subresource.mip_level &&
+                        copy.image_subresource.base_array_layer == other.image_subresource.base_array_layer &&
                         copy.image_offset.x < int64_t(other.image_offset.x) + other.image_extent.width &&
                         other.image_offset.x < int64_t(copy.image_offset.x) + copy.image_extent.width &&
                         copy.image_offset.y < int64_t(other.image_offset.y) + other.image_extent.height &&
@@ -84,6 +85,7 @@ namespace OpenGL { namespace VKNodes {
             copy.image_subresource.aspect_mask = Anvil::ImageAspectFlagBits::COLOR_BIT;
             copy.image_subresource.mip_level = upload.level;
             copy.image_subresource.layer_count = 1;
+            copy.image_subresource.base_array_layer = upload.layer;
             copy.image_offset = {upload.x, upload.y, 0};
             copy.image_extent = {upload.width, upload.height, 1};
             return copy;

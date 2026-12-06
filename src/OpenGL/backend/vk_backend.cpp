@@ -1439,12 +1439,8 @@ void OpenGL::VKBackend::on_objects_destroyed(const OpenGL::ObjectType& in_object
                 const auto object_id            = in_ids_ptr[n_id];
                 m_mapped_buffers.erase(object_id);
                 const auto object_creation_time = gl_buffer_manager_ptr->get_object_creation_time(object_id);
-                bool       result;
-
-                result = m_buffer_manager_ptr->destroy_object(object_id,
-                                                             object_creation_time);
-
-                vkgl_assert(result);
+                // Retire only after queued uploads and draws acquire their references.
+                m_scheduler_ptr->submit(CommandBaseUniquePtr(new DeleteBufferCommand(object_id, object_creation_time), std::default_delete<CommandBase>()));
             }
 
             break;
@@ -1779,16 +1775,17 @@ void OpenGL::VKBackend::tex_image_2d(const GLuint&                 in_id,
                                      const GLint&                  in_border,
                                      const OpenGL::PixelFormat&    in_format,
                                      const OpenGL::PixelType&      in_type,
-                                     const void*                   in_pixels_ptr)
+                                     const void*                   in_pixels_ptr,
+                              uint32_t in_layer)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    upload_texture_2d(in_id, in_level, 0, 0, in_width, in_height, in_format, in_type, in_pixels_ptr, true);
+    upload_texture_2d(in_id, in_level, 0, 0, in_width, in_height, in_format, in_type, in_pixels_ptr, true, in_layer);
 }
 
 void OpenGL::VKBackend::upload_texture_2d(GLuint id, GLint level, GLint x, GLint y, GLsizei width,
                                           GLsizei height, PixelFormat format, PixelType type, const void* pixels,
-                                          bool allocate_only)
+                                          bool allocate_only, uint32_t layer)
 {
     PerfScope profile("texture_upload", &m_profile_upload_ms);
     ++m_profile_uploads;
@@ -1799,13 +1796,13 @@ void OpenGL::VKBackend::upload_texture_2d(GLuint id, GLint level, GLint x, GLint
     auto textures = m_frontend_ptr->get_texture_manager_ptr();
     TextureTarget target;
     textures->get_texture_target(id, &target);
-    if (target != TextureTarget::_2D && target != TextureTarget::Rectangle) {
+    if (target != TextureTarget::_2D && target != TextureTarget::Rectangle && target != TextureTarget::Cube_Map) {
         error(ErrorCode::Invalid_Operation); return;
     }
     auto reference = textures->acquire_current_latest_snapshot_reference(id);
     const auto& payload = reference->get_payload();
     const std::vector<TextureMipStateUniquePtr>* mips = nullptr;
-    textures->get_texture_mip_state_ptr(id, &payload.time_marker, nullptr, &mips);
+    textures->get_texture_mip_state_ptr(id, &payload.time_marker, nullptr, &mips, layer);
     if (!mips || size_t(level) >= mips->size() || !mips->at(level) ||
         !mips->at(0)->width || !mips->at(0)->height) { error(ErrorCode::Invalid_Operation); return; }
     const auto& mip = *mips->at(level);
@@ -1829,7 +1826,7 @@ void OpenGL::VKBackend::upload_texture_2d(GLuint id, GLint level, GLint x, GLint
     if (!has_pbo && !pixels) {
         if (!allocate_only) { error(ErrorCode::Invalid_Value); return; }
         m_scheduler_ptr->submit(CommandBaseUniquePtr(new UploadTexture2DCommand(
-            std::move(reference), level, x, y, width, height, {})));
+            std::move(reference), level, x, y, width, height, {}, layer)));
         return;
     }
     unsigned channels = 0; bool bgra = false;
@@ -1875,7 +1872,7 @@ void OpenGL::VKBackend::upload_texture_2d(GLuint id, GLint level, GLint x, GLint
     }
     // Copy client bytes before returning; the scheduler preserves upload/draw order.
     m_scheduler_ptr->submit(CommandBaseUniquePtr(new UploadTexture2DCommand(
-        std::move(reference), level, x, y, width, height, std::move(converted))));
+        std::move(reference), level, x, y, width, height, std::move(converted), layer)));
 }
 
 void OpenGL::VKBackend::tex_image_3d(const GLuint&                 in_id,
@@ -1915,11 +1912,12 @@ void OpenGL::VKBackend::tex_sub_image_2d(const GLuint&              in_id,
                                          const GLsizei&             in_height,
                                          const OpenGL::PixelFormat& in_format,
                                          const OpenGL::PixelType&   in_type,
-                                         const void*                in_pixels)
+                                         const void*                in_pixels,
+                              uint32_t in_layer)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    upload_texture_2d(in_id, in_level, in_xoffset, in_yoffset, in_width, in_height, in_format, in_type, in_pixels, false);
+    upload_texture_2d(in_id, in_level, in_xoffset, in_yoffset, in_width, in_height, in_format, in_type, in_pixels, false, in_layer);
 }
 
 void OpenGL::VKBackend::tex_sub_image_3d(const GLuint&              in_id,
@@ -2090,6 +2088,10 @@ void OpenGL::VKBackend::update_uniform_data(const GLuint&              in_id,
 	}
 	else
 	{
+        if (uniform_resources_ptr->at(n_binding).buffer_blocks.empty()) {
+            state_manager->set_error(ErrorCode::Invalid_Operation);
+            return;
+        }
         auto& block = uniform_resources_ptr->at(n_binding).buffer_blocks.at(0);
         if (!block.is_default_uniform_buffer || !block.snapshot) return;
         const auto& uniform = post_link_data_ptr->active_uniforms.at(in_location);
@@ -2175,64 +2177,75 @@ bool OpenGL::VKBackend::update_texture_reference_for_uniform_resources(const Ope
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    bool result = false;
-    
-    auto uniform_resources_ptr = m_spirv_manager_ptr->get_uniform_resources(in_spirv_id);
-    bindings->sampled_textures.resize(uniform_resources_ptr->size());
-    bindings->uniform_snapshots.resize(uniform_resources_ptr->size());
-    if (uniform_resources_ptr->size() > 0)
-    {
-        vkgl_assert(frontend_context_state_ptr != nullptr);
-        
-    	for (uint32_t n_uniform_resource = 0;
-    				n_uniform_resource < uniform_resources_ptr->size();
-    				++n_uniform_resource)
-    	{
-    		auto& current_uniform_resource = uniform_resources_ptr->at(n_uniform_resource);
-    		
-    		auto& is_sampler 	= current_uniform_resource.is_sampler;
-    		auto& n_binding 	= current_uniform_resource.binding;
-    		
-    		if (n_binding == UINT_MAX)
-    		{
-        		continue;
-    		}
-    		
-    		if (is_sampler)
-    		{
-    			for (int i = 0;
-    					i < current_uniform_resource.samplers.size();
-    					i++)
-    			{
-    				auto& current_sampler = current_uniform_resource.samplers.at(i);
-    				
-        			auto texture_unit = 	current_sampler.texture_unit;
-        			
-                    if (texture_unit >= frontend_context_state_ptr->texture_image_units.size()) {
-                        fprintf(stderr, "VKGL invalid sampler unit=%u binding=%u program=%u\n", texture_unit, n_binding, frontend_context_state_ptr->program_proxy_reference_ptr->get_payload().id);
-                        m_frontend_ptr->get_state_manager_ptr()->set_error(OpenGL::ErrorCode::Invalid_Operation);
-                        return false;
-                    }
-                    const auto* texture_unit_state_ptr = &frontend_context_state_ptr->texture_image_units[texture_unit];
-        			vkgl_assert(texture_unit_state_ptr != nullptr);
-        			
-        			auto texture_id = texture_unit_state_ptr->binding_2d;
-                    if (texture_id == 0) return false;
-        			
-                    auto gl_texture_reference_ptr = m_frontend_ptr->get_texture_manager_ptr()->acquire_current_latest_snapshot_reference(texture_id);
-                    if (!gl_texture_reference_ptr) return false;
-                bindings->sampled_textures[n_uniform_resource].push_back(std::move(gl_texture_reference_ptr));
-    			}
-    		}
-    		else
-    		{
-                for (const auto& block : current_uniform_resource.buffer_blocks)
-                    bindings->uniform_snapshots[n_uniform_resource].push_back(block.snapshot);
-    		}
-    	}
+    const auto* resources = m_spirv_manager_ptr->get_uniform_resources(in_spirv_id);
+    vkgl_assert(resources->empty() || frontend_context_state_ptr != nullptr);
+    const bool captured = bindings->capture_uniform_resources(*resources, [this, frontend_context_state_ptr, bindings](TextureUnit texture_unit, uint32_t binding, TextureTarget target) -> GLTextureReferenceUniquePtr {
+        if (texture_unit >= frontend_context_state_ptr->texture_image_units.size()) {
+            fprintf(stderr, "VKGL invalid sampler unit=%u binding=%u program=%u\n", texture_unit, binding, frontend_context_state_ptr->program_proxy_reference_ptr->get_payload().id);
+            m_frontend_ptr->get_state_manager_ptr()->set_error(OpenGL::ErrorCode::Invalid_Operation);
+            return nullptr;
+        }
+        const auto& unit = frontend_context_state_ptr->texture_image_units[texture_unit];
+        const auto texture_id = target == TextureTarget::Cube_Map ? unit.binding_cube_map :
+            target == TextureTarget::Texture_Buffer ? unit.binding_texture_buffer : unit.binding_2d;
+        if (texture_id == 0) return nullptr;
+        bindings->sampled_samplers.push_back(m_frontend_ptr->get_texture_manager_ptr()->capture_sampler(texture_unit));
+        return m_frontend_ptr->get_texture_manager_ptr()->acquire_current_latest_snapshot_reference(texture_id);
+    });
+    if (!captured) return false;
+    bindings->texel_buffer_references.resize(bindings->sampled_textures.size());
+    bindings->texel_buffer_formats.resize(bindings->sampled_textures.size(), InternalFormat::Unknown);
+    for (size_t r = 0; r < resources->size(); ++r) {
+        const auto& resource = resources->at(r);
+        if (resource.binding == UINT32_MAX || !resource.is_sampler) continue;
+        for (size_t i = 0; i < resource.samplers.size(); ++i) {
+            if (resource.samplers[i].target != TextureTarget::Texture_Buffer) continue;
+            const auto slot = bindings->uniform_resource_ranges[r].offset + i;
+            const auto& texture = bindings->sampled_textures[slot]->get_payload();
+            const GLBufferReference* buffer = nullptr;
+            m_frontend_ptr->get_texture_manager_ptr()->get_texture_buffer(texture.id, &texture.time_marker,
+                &buffer, &bindings->texel_buffer_formats[slot]);
+            if (!buffer || !buffer->get_payload().id) return false;
+            bindings->texel_buffer_references[slot] = m_frontend_ptr->get_buffer_manager_ptr()->acquire_current_latest_snapshot_reference(buffer->get_payload().id);
+        }
     }
-    
-    result = true;
-    return result;
+    bindings->uniform_buffer_references.resize(bindings->uniform_snapshots.size());
+    const auto& program = bindings->program_payload;
+    const AttributeLocationBindingMap* attributes = nullptr;
+    const FragDataLocationMap* fragments = nullptr;
+    const std::unordered_map<uint32_t, uint32_t>* block_bindings = nullptr;
+    m_frontend_ptr->get_program_manager_ptr()->get_program_link_time_properties(
+        program.id, &program.time_marker, &attributes, &fragments, &block_bindings);
+    for (size_t r = 0; r < resources->size(); ++r) {
+        const auto& resource = resources->at(r);
+        if (resource.binding == UINT32_MAX || resource.is_sampler) continue;
+        for (size_t i = 0; i < resource.buffer_blocks.size(); ++i) {
+            const auto& block = resource.buffer_blocks[i];
+            if (block.is_default_uniform_buffer) continue;
+            uint32_t index = 0;
+            if (block_bindings) {
+                auto mapping = block_bindings->find(block.uniform_block_index);
+                if (mapping != block_bindings->end()) index = mapping->second;
+            }
+            auto binding = frontend_context_state_ptr->indexed_buffer_proxy_binding_ptrs.find(
+                IndexedBufferTarget(BufferTarget::Uniform_Buffer, index));
+            if (binding == frontend_context_state_ptr->indexed_buffer_proxy_binding_ptrs.end() || !binding->second.reference_ptr) {
+                return false;
+            }
+            const auto& source = binding->second;
+            auto reference = m_frontend_ptr->get_buffer_manager_ptr()->acquire_current_latest_snapshot_reference(source.reference_ptr->get_payload().id);
+            const auto size = m_frontend_ptr->get_buffer_manager_ptr()->get_buffer_size(reference->get_payload().id, &reference->get_payload().time_marker);
+            const size_t offset = source.start_offset == SIZE_MAX ? 0 : source.start_offset;
+            if (offset > size || block.data_size > size - offset || (source.size != SIZE_MAX && block.data_size > source.size)) {
+                return false;
+            }
+            const size_t slot = bindings->uniform_resource_ranges[r].offset + i;
+            auto snapshot = std::make_shared<UniformBufferSnapshot>();
+            snapshot->offset = offset;
+            snapshot->range = block.data_size;
+            bindings->uniform_snapshots[slot] = std::move(snapshot);
+            bindings->uniform_buffer_references[slot] = std::move(reference);
+        }
+    }
+    return true;
 }
-

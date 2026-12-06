@@ -359,7 +359,7 @@ Anvil::BufferUsageFlags OpenGL::VKUtils::get_buffer_usage_flags_for_gl_buffer(co
     
     // A GL buffer can be rebound as vertex, index or uniform storage after a GPU copy.
     Anvil::BufferUsageFlags result = Anvil::BufferUsageFlagBits::TRANSFER_SRC_BIT | Anvil::BufferUsageFlagBits::TRANSFER_DST_BIT |
-        Anvil::BufferUsageFlagBits::VERTEX_BUFFER_BIT | Anvil::BufferUsageFlagBits::INDEX_BUFFER_BIT | Anvil::BufferUsageFlagBits::UNIFORM_BUFFER_BIT;
+        Anvil::BufferUsageFlagBits::VERTEX_BUFFER_BIT | Anvil::BufferUsageFlagBits::INDEX_BUFFER_BIT | Anvil::BufferUsageFlagBits::UNIFORM_BUFFER_BIT | Anvil::BufferUsageFlagBits::UNIFORM_TEXEL_BUFFER_BIT;
 
     vkgl_assert(in_buffer_targets_ptr != nullptr);
 

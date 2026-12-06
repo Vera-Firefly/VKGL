@@ -26,7 +26,7 @@ inline bool ENABLED_GL_NO_ERROR(OpenGL::Context* in_context_ptr)
 inline void SET_GL_ERROR(OpenGL::IContextObjectManagers* in_context_ptr,
 							GLenum in_gl_error)
 {
-	in_context_ptr->get_state_manager_ptr()->set_error(OpenGL::Utils::get_error_code_for_gl_enum(in_gl_error) );
+    in_context_ptr->get_state_manager_ptr()->set_error(OpenGL::Utils::get_error_code_for_gl_enum(in_gl_error) );
 }
 
 
@@ -3873,8 +3873,8 @@ void glTexImage2D (GLenum target, GLint level, GLint internalformat, GLsizei wid
             target == GL_PROXY_TEXTURE_RECTANGLE ||
             target == GL_PROXY_TEXTURE_CUBE_MAP)
     	{
-    		if ((width <= 0 || width > max_texture_size) ||
-    			(height <= 0 || height > max_texture_size) )
+            if ((width < 0 || width > max_texture_size) ||
+                (height < 0 || height > max_texture_size) )
     		{
     			internalformat = 0;
     			width = 0;
@@ -3938,8 +3938,8 @@ void glTexImage2D (GLenum target, GLint level, GLint internalformat, GLsizei wid
     		goto end;
     	}
     	
-    	if ((width <= 0 || width > max_texture_size) ||
-    		(height <= 0 || height > max_texture_size) )
+        if ((width < 0 || width > max_texture_size) ||
+            (height < 0 || height > max_texture_size) )
     	{
     		SET_GL_ERROR(in_context_p,
     						GL_INVALID_VALUE);
@@ -4072,11 +4072,9 @@ void glDisable (GLenum cap){
     	}
     	default:
     	{
-        	if (cap >= GL_LIGHT0)
+            if (cap >= GL_LIGHT0 && cap - GL_LIGHT0 < fpe_state_ptr->state.light_enabled.size())
         	{
-        		uint32_t n_light = std::clamp((int)(cap - GL_LIGHT0),
-        									0,
-        									(int)(fpe_state_ptr->state.light_enabled.size() ) );
+                const uint32_t n_light = cap - GL_LIGHT0;
         		
         		fpe_state_ptr->state.light_enabled.at(n_light) = false;
         	}
@@ -4146,11 +4144,9 @@ void glEnable (GLenum cap){
     	}
     	default:
     	{
-        	if (cap >= GL_LIGHT0)
+            if (cap >= GL_LIGHT0 && cap - GL_LIGHT0 < fpe_state_ptr->state.light_enabled.size())
         	{
-        		uint32_t n_light = std::clamp((int)(cap - GL_LIGHT0),
-        									0,
-        									(int)(fpe_state_ptr->state.light_enabled.size() ) );
+                const uint32_t n_light = cap - GL_LIGHT0;
         		
         		fpe_state_ptr->state.light_enabled.at(n_light) = true;
         	}
@@ -4363,11 +4359,9 @@ GLboolean glIsEnabled (GLenum cap){
     	}
     	default:
     	{
-        	if (cap >= GL_LIGHT0)
+            if (cap >= GL_LIGHT0 && cap - GL_LIGHT0 < fpe_state_ptr->state.light_enabled.size())
         	{
-        		uint32_t n_light = std::clamp((int)(cap - GL_LIGHT0),
-        									0,
-        									(int)(fpe_state_ptr->state.light_enabled.size() ) );
+                const uint32_t n_light = cap - GL_LIGHT0;
         		
         		result = fpe_state_ptr->state.light_enabled.at(n_light);
         	}

@@ -2375,15 +2375,14 @@ bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNod
             memcpy(uniform_bytes.data() + offset, snapshot->bytes.data(), snapshot->bytes.size());
             pending.push_back(snapshot);
         }
-        for (const auto& resource : bindings->uniform_snapshots)
-            for (const auto& snapshot : resource) {
-                if (!snapshot || snapshot->buffer || !seen.insert(snapshot.get()).second) continue;
-                const size_t offset = (uniform_bytes.size() + alignment - 1) / alignment * alignment;
-                snapshot->offset = offset;
-                uniform_bytes.resize(offset + snapshot->bytes.size());
-                memcpy(uniform_bytes.data() + offset, snapshot->bytes.data(), snapshot->bytes.size());
-                pending.push_back(snapshot);
-            }
+        for (const auto& snapshot : bindings->uniform_snapshots) {
+            if (!snapshot || snapshot->buffer || snapshot->bytes.empty() || !seen.insert(snapshot.get()).second) continue;
+            const size_t offset = (uniform_bytes.size() + alignment - 1) / alignment * alignment;
+            snapshot->offset = offset;
+            uniform_bytes.resize(offset + snapshot->bytes.size());
+            memcpy(uniform_bytes.data() + offset, snapshot->bytes.data(), snapshot->bytes.size());
+            pending.push_back(snapshot);
+        }
     }
     if (!pending.empty()) {
         auto info = Anvil::BufferCreateInfo::create_alloc(m_backend_ptr->get_device_ptr(), uniform_bytes.size(),

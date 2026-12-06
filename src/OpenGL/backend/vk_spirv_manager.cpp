@@ -785,6 +785,15 @@ OpenGL::VariableType OpenGL::VKSPIRVManager::get_variable_type_for_glslang_type(
                     sampler.type == glslang::EbtUint ? VariableType::Usampler2D :
                     sampler.shadow ? VariableType::Sampler2DShadow : VariableType::Sampler2D;
             }
+            else if (sampler.dim == glslang::EsdCube && !sampler.arrayed && !sampler.ms) {
+                result = sampler.type == glslang::EbtInt ? VariableType::IsamplerCube :
+                    sampler.type == glslang::EbtUint ? VariableType::UsamplerCube :
+                    sampler.shadow ? VariableType::SamplerCubeShadow : VariableType::SamplerCube;
+            }
+            else if (sampler.dim == glslang::EsdBuffer) {
+                result = sampler.type == glslang::EbtInt ? VariableType::IsamplerBuffer :
+                    sampler.type == glslang::EbtUint ? VariableType::UsamplerBuffer : VariableType::SamplerBuffer;
+            }
             break;
         }
 
@@ -1966,7 +1975,10 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
             		auto& type 						= current_active_uniform.type;
             		
                 if (type == VariableType::Sampler2D || type == VariableType::Sampler2DShadow ||
-                        type == VariableType::Isampler2D || type == VariableType::Usampler2D)
+                        type == VariableType::Isampler2D || type == VariableType::Usampler2D ||
+                        type == VariableType::SamplerCube || type == VariableType::SamplerCubeShadow ||
+                        type == VariableType::IsamplerCube || type == VariableType::UsamplerCube ||
+                        type == VariableType::SamplerBuffer || type == VariableType::IsamplerBuffer || type == VariableType::UsamplerBuffer)
             		{
             			uniform_resource.is_sampler 		= true;
             			uniform_resource.is_uniform_buffer = false;
@@ -1978,6 +1990,11 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
             					i++)
             			{
             				uniform_resource.samplers.push_back(OpenGL::UniformResource::SamplerInfo() );
+                        if (type == VariableType::SamplerCube || type == VariableType::SamplerCubeShadow ||
+                            type == VariableType::IsamplerCube || type == VariableType::UsamplerCube)
+                            uniform_resource.samplers.back().target = TextureTarget::Cube_Map;
+                        if (type == VariableType::SamplerBuffer || type == VariableType::IsamplerBuffer || type == VariableType::UsamplerBuffer)
+                            uniform_resource.samplers.back().target = TextureTarget::Texture_Buffer;
             			}
             		}
             		else
@@ -1998,7 +2015,10 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
             		auto& type 						= current_active_uniform_block.active_uniforms.at(0).type;
             		
                 if (type == VariableType::Sampler2D || type == VariableType::Sampler2DShadow ||
-                        type == VariableType::Isampler2D || type == VariableType::Usampler2D)
+                        type == VariableType::Isampler2D || type == VariableType::Usampler2D ||
+                        type == VariableType::SamplerCube || type == VariableType::SamplerCubeShadow ||
+                        type == VariableType::IsamplerCube || type == VariableType::UsamplerCube ||
+                        type == VariableType::SamplerBuffer || type == VariableType::IsamplerBuffer || type == VariableType::UsamplerBuffer)
             		{
             			continue;
             		}
@@ -2014,6 +2034,8 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
                 			auto& new_buffer_block = uniform_resource.buffer_blocks.back();
                 			
                 			uint32_t buffer_size 						= current_active_uniform_block.data_size;
+                        new_buffer_block.uniform_block_index = current_active_uniform_block.index;
+                        new_buffer_block.data_size = buffer_size;
                 			new_buffer_block.is_default_uniform_buffer = current_active_uniform_block.active_uniforms.at(0).is_default_uniform;
                 			
                 			for (auto& current_active_uniform : current_active_uniform_block.active_uniforms)
@@ -2033,7 +2055,7 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
                     }
                 			else
                 			{
-                				vkgl_not_implemented();
+                            new_buffer_block.snapshot.reset();
                 			}
                 		}
             		}
@@ -2070,7 +2092,8 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
                 		
                 		if (is_sampler)
                 		{
-                			descriptor_type = Anvil::DescriptorType::COMBINED_IMAGE_SAMPLER;
+                        descriptor_type = !current_uniform_resource.samplers.empty() && current_uniform_resource.samplers.front().target == TextureTarget::Texture_Buffer ?
+                            Anvil::DescriptorType::UNIFORM_TEXEL_BUFFER : Anvil::DescriptorType::COMBINED_IMAGE_SAMPLER;
                 			
                 			n_elements = current_uniform_resource.samplers.size();
                 		}

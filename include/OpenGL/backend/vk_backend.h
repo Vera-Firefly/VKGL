@@ -398,7 +398,8 @@ namespace OpenGL
                           const GLint&                  in_border,
                           const OpenGL::PixelFormat&    in_format,
                           const OpenGL::PixelType&      in_type,
-                          const void*                   in_pixels_ptr) final;
+                          const void*                   in_pixels_ptr,
+                              uint32_t in_layer = 0) final;
         void tex_image_3d(const GLuint&                 in_id,
                           const GLint&                  in_level,
                           const OpenGL::InternalFormat& in_internalformat,
@@ -425,7 +426,8 @@ namespace OpenGL
                               const GLsizei&             in_height,
                               const OpenGL::PixelFormat& in_format,
                               const OpenGL::PixelType&   in_type,
-                              const void*                in_pixels) final;
+                              const void*                in_pixels,
+                              uint32_t in_layer = 0) final;
         void tex_sub_image_3d(const GLuint&              in_id,
                               const GLint&               in_level,
                               const GLint&               in_xoffset,
@@ -456,7 +458,7 @@ namespace OpenGL
         bool init_capabilities();
         void upload_texture_2d(GLuint id, GLint level, GLint x, GLint y, GLsizei width,
                                GLsizei height, PixelFormat format, PixelType type, const void* pixels,
-                               bool allocate_only);
+                               bool allocate_only, uint32_t layer = 0);
         
         bool update_texture_reference_for_uniform_resources(const OpenGL::SPIRVBlobID& in_spirv_id, const OpenGL::ContextState* state, OpenGL::GLContextStateBindingReferences* bindings);
 

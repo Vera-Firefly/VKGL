@@ -18,6 +18,7 @@ namespace OpenGL
         ACQUIRE_SWAPCHAIN_IMAGE,
         BUFFER_DATA,
         BUFFER_SUB_DATA,
+        DELETE_BUFFER,
         CLEAR,
         BLIT_FRAMEBUFFER,
         COMPRESSED_TEX_IMAGE_1D,
@@ -90,6 +91,13 @@ namespace OpenGL
 
     typedef std::unique_ptr<CommandBase, std::function<void(CommandBase*) > > CommandBaseUniquePtr;
 
+    struct DeleteBufferCommand : CommandBase {
+        GLuint id;
+        TimeMarker creation_time;
+        DeleteBufferCommand(GLuint buffer, TimeMarker creation)
+            : CommandBase(CommandType::DELETE_BUFFER), id(buffer), creation_time(creation) {}
+    };
+
     struct RetirePresentCommand : CommandBase {
         VKGL::Fence* target;
         VKGL::Fence* completion;
@@ -99,14 +107,14 @@ namespace OpenGL
 
     struct UploadTexture2DCommand : public CommandBase {
         GLTextureReferenceUniquePtr texture;
-        uint32_t level, width, height;
+        uint32_t level, width, height, layer;
         int32_t x, y;
         std::vector<uint8_t> bytes;
 
         UploadTexture2DCommand(GLTextureReferenceUniquePtr reference, uint32_t mip, int32_t offset_x,
-                               int32_t offset_y, uint32_t w, uint32_t h, std::vector<uint8_t> data)
+                               int32_t offset_y, uint32_t w, uint32_t h, std::vector<uint8_t> data, uint32_t array_layer = 0)
             :CommandBase(CommandType::UPLOAD_TEXTURE_2D), texture(std::move(reference)),
-             level(mip), width(w), height(h), x(offset_x), y(offset_y), bytes(std::move(data)) {}
+             level(mip), width(w), height(h), layer(array_layer), x(offset_x), y(offset_y), bytes(std::move(data)) {}
     };
 
     struct FenceSyncCommand : public CommandBase {

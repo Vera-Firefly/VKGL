@@ -421,8 +421,8 @@ static void convert_from_u64(const void*                       in_vals_ptr,
             {
                 int32_t* result_ptr = reinterpret_cast<int32_t*>(out_result_ptr) + n_val;
 
-                *result_ptr = static_cast<int32_t>(std::max(in_vals_u64_ptr[n_val],
-                                                   static_cast<uint64_t>(UINT32_MAX) ));
+                *result_ptr = static_cast<int32_t>(std::min(in_vals_u64_ptr[n_val],
+                                                   static_cast<uint64_t>(INT32_MAX) ));
 
                 break;
             }
@@ -431,7 +431,7 @@ static void convert_from_u64(const void*                       in_vals_ptr,
             {
                 uint32_t* result_ptr = reinterpret_cast<uint32_t*>(out_result_ptr) + n_val;
 
-                *result_ptr = static_cast<uint32_t>(std::max(in_vals_u64_ptr[n_val],
+                *result_ptr = static_cast<uint32_t>(std::min(in_vals_u64_ptr[n_val],
                                                              static_cast<uint64_t>(UINT32_MAX) ));
 
                 break;

@@ -254,7 +254,8 @@ namespace OpenGL
                                   const GLint&                  in_border,
                                   const OpenGL::PixelFormat&    in_format,
                                   const OpenGL::PixelType&      in_type,
-                                  const void*                   in_pixels_ptr) = 0;
+                                  const void*                   in_pixels_ptr,
+                              uint32_t in_layer = 0) = 0;
         virtual void tex_image_3d(const GLuint&                 in_id,
                                   const GLint&                  in_level,
                                   const OpenGL::InternalFormat& in_internalformat,
@@ -281,7 +282,8 @@ namespace OpenGL
                                       const GLsizei&             in_height,
                                       const OpenGL::PixelFormat& in_format,
                                       const OpenGL::PixelType&   in_type,
-                                      const void*                in_pixels) = 0;
+                                      const void*                in_pixels,
+                              uint32_t in_layer = 0) = 0;
         virtual void tex_sub_image_3d(const GLuint&              in_id,
                                       const GLint&               in_level,
                                       const GLint&               in_xoffset,

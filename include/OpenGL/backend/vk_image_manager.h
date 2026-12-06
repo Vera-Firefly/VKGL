@@ -29,6 +29,8 @@ namespace OpenGL
         OpenGL::VKImageReferenceUniquePtr acquire_object(const GLuint&             in_id,
                                                           OpenGL::TimeMarker        in_frontend_object_creation_time,
                                                           OpenGL::TimeMarker        in_texture_marker);
+        std::shared_ptr<Anvil::Sampler> get_sampler(const std::shared_ptr<const TextureState>& state);
+        Anvil::ImageView* get_sampling_view(const VKImageReference* image, const TextureState& sampler);
         bool                               create_object (const GLuint&             in_id,
                                                           const OpenGL::TimeMarker& in_frontend_object_creation_time,
                                                           OpenGL::ObjectType		in_frontend_object_type);
@@ -53,6 +55,7 @@ namespace OpenGL
             std::shared_ptr<std::map<std::pair<uint32_t, uint32_t>, Anvil::ImageViewUniquePtr>> attachment_views =
                 std::make_shared<std::map<std::pair<uint32_t, uint32_t>, Anvil::ImageViewUniquePtr>>();
             std::shared_ptr<Anvil::Sampler> sampler_ptr;
+            std::map<bool, Anvil::ImageViewUniquePtr> sampling_views;
             uint32_t reference_count = 0;
 
             ImageProps(std::shared_ptr<Anvil::Image>    in_image_ptr,
@@ -126,6 +129,13 @@ namespace OpenGL
                                                           const OpenGL::TextureState* texture_state = nullptr);
         Anvil::SamplerUniquePtr create_vk_sampler         (const GLuint&               in_id,
         														OpenGL::TimeMarker 		in_frontend_time_marker);
+
+        Anvil::SamplerUniquePtr create_vk_sampler(const TextureState& state);
+        struct CachedSampler {
+            std::weak_ptr<const TextureState> state;
+            std::shared_ptr<Anvil::Sampler> sampler;
+        };
+        std::unordered_map<const TextureState*, CachedSampler> m_samplers;
 
         uint32_t get_n_references      (const ImageData*          in_image_data_ptr) const;
         void     on_reference_created  (ImageData*                in_image_data_ptr,

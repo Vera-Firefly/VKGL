@@ -221,6 +221,8 @@ OpenGL::UniformResource::BufferBlockInfo::BufferBlockInfo(const BufferBlockInfo&
 {
 	is_default_uniform_buffer = in_buffer_block_info.is_default_uniform_buffer;
 	snapshot = in_buffer_block_info.snapshot;
+    uniform_block_index = in_buffer_block_info.uniform_block_index;
+    data_size = in_buffer_block_info.data_size;
     buffers = in_buffer_block_info.buffers;
 }
 
@@ -248,6 +250,7 @@ OpenGL::UniformResource::SamplerInfo::SamplerInfo(const SamplerInfo& in_sampler_
 	{
 		vk_image_reference_ptr = in_sampler_info.vk_image_reference_ptr->clone();
 	}
+    target = in_sampler_info.target;
 }
 
 OpenGL::BufferState::BufferState()
