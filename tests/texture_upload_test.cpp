@@ -35,5 +35,26 @@ int main() {
     assert(!TextureUpload::source_layout(1, 1, 4, unpack, stride, offset, size));
     unpack = {3, 0, 0, 0, false};
     assert(!TextureUpload::convert(&packed, 1, 1, PixelFormat::RGBA, PixelType::Unsigned_Byte, unpack, 4, false, output));
-    puts("Texture upload conversion: PASS (padding, skips, BGRA, packed types, swap bytes, overflow)");
+    size_t image_stride;
+    unpack = {4, 3, 1, 1, false};
+    assert(TextureUpload::volume_layout(2, 2, 2, 1, unpack, 4, 1, stride, image_stride, offset, size));
+    assert(stride == 4 && image_stride == 16 && offset == 21 && size == 43);
+    std::vector<uint8_t> volume(43);
+    volume[21] = 1; volume[22] = 2; volume[25] = 3; volume[26] = 4;
+    volume[37] = 5; volume[38] = 6; volume[41] = 7; volume[42] = 8;
+    assert(TextureUpload::copy_volume(volume.data(), 2, 2, 2, 1, 1, 1, 255, unpack, 4, 1, output));
+    assert((output == std::vector<uint8_t>{1,2,3,4,5,6,7,8}));
+    const uint16_t half_rgb[] = {0x3c00, 0x3800, 0x3400, 0x3000, 0x2c00, 0x2800};
+    unpack = {2, 0, 0, 0, false};
+    assert(TextureUpload::copy_volume(half_rgb, 1, 1, 2, 3, 4, 2, 0x3c00, unpack, 0, 0, output));
+    const uint16_t half_rgba[] = {0x3c00, 0x3800, 0x3400, 0x3c00, 0x3000, 0x2c00, 0x2800, 0x3c00};
+    assert(output.size() == sizeof(half_rgba) && memcmp(output.data(), half_rgba, sizeof(half_rgba)) == 0);
+    unpack.swap_bytes = true;
+    assert(TextureUpload::copy_volume(half_rgb, 1, 1, 2, 3, 4, 2, 0x3c00, unpack, 0, 0, output));
+    assert(output[0] == 0x3c && output[1] == 0 && output[6] == 0 && output[7] == 0x3c);
+    unpack = {4, 0, 0, 0, false};
+    assert(!TextureUpload::volume_layout(1, 1, SIZE_MAX, 4, unpack, 0, 0, stride, image_stride, offset, size));
+    assert(!TextureUpload::volume_layout(1, 1, 2, 4, unpack, SIZE_MAX, 0, stride, image_stride, offset, size));
+    assert(!TextureUpload::volume_layout(1, 1, 2, 4, unpack, 0, SIZE_MAX, stride, image_stride, offset, size));
+    puts("Texture upload conversion: PASS (rows, volumes, half floats, padding, skips, swap bytes, overflow)");
 }

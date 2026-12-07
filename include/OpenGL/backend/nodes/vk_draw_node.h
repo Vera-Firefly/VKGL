@@ -126,7 +126,7 @@ namespace OpenGL
                  OpenGL::GLContextStateReferenceUniquePtr         in_frontend_context_state_reference_ptr,
                  OpenGL::GLContextStateBindingReferencesUniquePtr in_frontend_context_state_binding_references_ptr);
 
-            void init_info();
+            bool init_info();
 
             /* Private variables */
             IBackend*                                        m_backend_ptr;

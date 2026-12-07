@@ -69,7 +69,8 @@ OpenGL::GLVAOManager::VAO& OpenGL::GLVAOManager::VAO::operator=(const OpenGL::GL
 OpenGL::GLVAOManager::GLVAOManager(const IGLLimits*              in_limits_ptr,
                                    const IContextObjectManagers* in_frontend_object_managers_ptr)
     :GLObjectManager               (1,   /* in_first_valid_nondefault_id */
-                                    true /* in_expose_default_object     */),
+                                    true, /* in_expose_default_object */
+                                    true  /* in_defer_initialization */),
      m_frontend_object_managers_ptr(in_frontend_object_managers_ptr),
      m_limits_ptr                  (in_limits_ptr)
 {

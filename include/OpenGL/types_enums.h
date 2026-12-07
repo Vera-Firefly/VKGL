@@ -833,6 +833,7 @@ namespace OpenGL
         Compressed_SRGB_Alpha,
         Compressed_SRGB_Alpha_BPTC_UNorm,
 
+        RGB16,
         Unknown
     };
 

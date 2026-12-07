@@ -4,8 +4,18 @@
 #include <regex>
 #include <string>
 #include <cctype>
+#include <unordered_map>
+#include <unordered_set>
+#include <string_view>
 
 namespace OpenGL { namespace ShaderSource {
+inline const std::regex& cached_regex(const std::string& pattern)
+{
+    thread_local std::unordered_map<std::string, std::regex> expressions;
+    auto found = expressions.find(pattern);
+    if (found == expressions.end()) found = expressions.emplace(pattern, std::regex(pattern)).first;
+    return found->second;
+}
 inline bool uses_identifier(const std::string& source, const std::string& identifier)
 {
     for (size_t i = 0; i < source.size();) {
@@ -29,6 +39,81 @@ inline bool uses_identifier(const std::string& source, const std::string& identi
         } else ++i;
     }
     return false;
+}
+
+inline void rewrite_compatibility_identifiers(std::string& source, bool vertex, bool fragment)
+{
+    static const std::unordered_set<std::string_view> builtins = {
+        "gl_ModelViewMatrix", "gl_ProjectionMatrix", "gl_ModelViewProjectionMatrix", "gl_NormalMatrix",
+        "gl_ModelViewMatrixInverse", "gl_ProjectionMatrixInverse", "gl_ModelViewProjectionMatrixInverse",
+        "gl_ModelViewMatrixTranspose", "gl_ProjectionMatrixTranspose", "gl_ModelViewProjectionMatrixTranspose",
+        "gl_ModelViewMatrixInverseTranspose", "gl_ProjectionMatrixInverseTranspose", "gl_ModelViewProjectionMatrixInverseTranspose",
+        "gl_NormalScale", "gl_MaterialParameters", "gl_FrontMaterial", "gl_BackMaterial",
+        "gl_LightModelParameters", "gl_LightModel", "gl_LightModelProducts", "gl_FrontLightModelProduct", "gl_BackLightModelProduct",
+        "gl_FogParameters", "gl_Fog", "gl_TextureMatrix", "gl_TextureMatrixInverse", "gl_TextureMatrixTranspose",
+        "gl_TextureMatrixInverseTranspose", "gl_LightSourceParameters", "gl_LightSource", "gl_LightProducts",
+        "gl_FrontLightProduct", "gl_BackLightProduct", "gl_TextureEnvColor",
+        "gl_EyePlaneS", "gl_EyePlaneT", "gl_EyePlaneR", "gl_EyePlaneQ",
+        "gl_ObjectPlaneS", "gl_ObjectPlaneT", "gl_ObjectPlaneR", "gl_ObjectPlaneQ",
+        "gl_Color", "gl_SecondaryColor", "gl_Normal", "gl_Vertex",
+        "gl_MultiTexCoord0", "gl_MultiTexCoord1", "gl_MultiTexCoord2", "gl_MultiTexCoord3",
+        "gl_MultiTexCoord4", "gl_MultiTexCoord5", "gl_MultiTexCoord6", "gl_MultiTexCoord7",
+        "gl_FogCoord", "gl_ClipVertex", "gl_FrontColor", "gl_BackColor", "gl_FrontSecondaryColor", "gl_BackSecondaryColor",
+        "gl_TexCoord", "gl_FogFragCoord", "gl_FragColor", "gl_FragData"
+    };
+    std::string result;
+    result.reserve(source.size());
+    for (size_t i = 0; i < source.size();) {
+        const size_t start = i;
+        if (source.compare(i, 2, "//") == 0) {
+            i = source.find('\n', i + 2);
+            if (i == std::string::npos) i = source.size();
+        } else if (source.compare(i, 2, "/*") == 0) {
+            i = source.find("*/", i + 2);
+            i = i == std::string::npos ? source.size() : i + 2;
+        } else if (source[i] == '"') {
+            ++i;
+            while (i < source.size()) {
+                if (source[i] == '\\' && i + 1 < source.size()) i += 2;
+                else if (source[i++] == '"') break;
+            }
+        } else if (std::isalnum(static_cast<unsigned char>(source[i])) || source[i] == '_') {
+            do { ++i; } while (i < source.size() &&
+                (std::isalnum(static_cast<unsigned char>(source[i])) || source[i] == '_'));
+            const std::string_view token(source.data() + start, i - start);
+            if (token.substr(0, 5) == "vkgl_") {
+                result += '_';
+            } else if (builtins.count(token)) {
+                result += "vkgl_";
+            } else if (token == "attribute" && vertex) {
+                result += "in";
+                continue;
+            } else if (token == "varying" && (vertex || fragment)) {
+                result += vertex ? "out" : "in";
+                continue;
+            } else {
+                size_t next = i;
+                while (next < source.size() && std::isspace(static_cast<unsigned char>(source[next]))) ++next;
+                if (next < source.size() && source[next] == '(') {
+                    if (token == "ftransform") {
+                        result += "vkgl_";
+                    } else {
+                        const bool texture = token.substr(0, 7) == "texture";
+                        const bool shadow = token.substr(0, 6) == "shadow";
+                        const size_t prefix = texture ? 7 : 6;
+                        if ((texture || shadow) && token.size() >= prefix + 2 &&
+                            token[prefix] >= '1' && token[prefix] <= '3' && token[prefix + 1] == 'D') {
+                            result += "texture";
+                            result.append(token.data() + prefix + 2, token.size() - prefix - 2);
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else ++i;
+        result.append(source, start, i - start);
+    }
+    source.swap(result);
 }
 
 inline void rename_legacy_identifiers(std::string& source)

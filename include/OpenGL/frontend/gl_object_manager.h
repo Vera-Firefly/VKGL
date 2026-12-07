@@ -78,7 +78,8 @@ namespace OpenGL
                     /* Only destroy the object *IF* there are no remaining active references. Otherwise, assign
                      * a corresponding status to the object and leave it alone.
                      */
-                    if (m_object_ptrs.at(current_id)->snapshot_manager_ptr->get_n_references(true /* include_tot_snapshot_references */) == 0)
+                    if (!m_object_ptrs.at(current_id)->snapshot_manager_ptr ||
+                        m_object_ptrs.at(current_id)->snapshot_manager_ptr->get_n_references(true /* include_tot_snapshot_references */) == 0)
                     {
                         delete_object(current_id);
                     }
@@ -159,6 +160,7 @@ namespace OpenGL
 
                 if (object_status == Status::Created_Not_Bound)
                 {
+                    get_general_object_props_ptr(in_id)->initialize_snapshot();
                     set_object_status(in_id,
                                       Status::Alive);
                 	result = true;
@@ -210,6 +212,7 @@ namespace OpenGL
             auto object_ptr = get_general_object_props_ptr(in_id);
             if (object_ptr != nullptr)
             {
+                object_ptr->initialize_snapshot();
                 result_ptr = acquire_reference(in_id,
                                                object_ptr->snapshot_manager_ptr->get_last_modified_time() );
             }
@@ -255,20 +258,28 @@ namespace OpenGL
             GLuint                                                                                                          id;
             std::unique_ptr<OpenGL::SnapshotManager<ObjectReferenceType, ObjectReferenceUniquePtrType, OpenGL::GLPayload> > snapshot_manager_ptr;
             Status                                                                                                          status;
+            IStateSnapshotAccessors* accessors;
+            std::function<void()> on_references_deleted;
 
             GeneralObjectProps(IStateSnapshotAccessors* in_state_snapshot_accessors_ptr,
                                const GLuint&            in_id,
-                               std::function<void()>    in_on_all_references_deleted_func)
+                               std::function<void()>    in_on_all_references_deleted_func,
+                               bool                     defer_initialization)
             {
                 creation_time = std::chrono::high_resolution_clock::now();
                 id            = in_id;
                 status        = Status::Created_Not_Bound;
+                accessors = in_state_snapshot_accessors_ptr;
+                on_references_deleted = std::move(in_on_all_references_deleted_func);
+                if (!defer_initialization) initialize_snapshot();
+            }
 
+            void initialize_snapshot()
+            {
+                if (snapshot_manager_ptr) return;
                 snapshot_manager_ptr.reset(
-                    new SnapshotManager<ObjectReferenceType, ObjectReferenceUniquePtrType, GLPayload>(id,
-                                                                                                      in_state_snapshot_accessors_ptr,
-                                                                                                      std::chrono::high_resolution_clock::now(),
-                                                                                                      in_on_all_references_deleted_func)
+                    new SnapshotManager<ObjectReferenceType, ObjectReferenceUniquePtrType, GLPayload>(id, accessors,
+                        creation_time, on_references_deleted)
                 );
             }
         } GeneralObjectProps;
@@ -276,10 +287,12 @@ namespace OpenGL
         /* Protected functions */
 
         GLObjectManager(const GLuint& in_first_valid_nondefault_id,
-                        const bool&   in_expose_default_object)
+                        const bool&   in_expose_default_object,
+                        bool          in_defer_initialization = false)
             :m_expose_default_object    (in_expose_default_object),
              m_first_valid_nondefault_id(in_first_valid_nondefault_id),
-             m_releasing                (false)
+             m_releasing                (false),
+             m_defer_initialization      (in_defer_initialization)
         {
             /*  Stub */
         }
@@ -303,6 +316,7 @@ namespace OpenGL
                 vkgl_assert(object_ptr != nullptr);
                 if (object_ptr != nullptr)
                 {
+                    object_ptr->initialize_snapshot();
                     #if defined(_DEBUG)
                     {
                         const auto& object_status = object_ptr->status;
@@ -480,8 +494,9 @@ vkgl_printf("this = %p", this);
             vkgl_assert(object_iterator != m_object_ptrs.end() );
             if (object_iterator != m_object_ptrs.end() )
             {
-                const auto n_nontot_references = object_iterator->second->snapshot_manager_ptr->get_n_references(false /* in_include_tot_snapshots_references */);
-                const auto n_snapshots         = object_iterator->second->snapshot_manager_ptr->get_n_snapshots ();
+                const auto snapshot_manager = object_iterator->second->snapshot_manager_ptr.get();
+                const auto n_nontot_references = snapshot_manager ? snapshot_manager->get_n_references(false) : 0;
+                const auto n_snapshots = snapshot_manager ? snapshot_manager->get_n_snapshots() : 0;
 
                 vkgl_assert((n_snapshots == 0)                             ||
                             (n_snapshots == 1 && n_nontot_references == 0) );
@@ -542,7 +557,8 @@ vkgl_printf("this = %p", this);
                                            in_id,
                                            std::bind(&OpenGL::GLObjectManager<ObjectReferenceType, ObjectReferenceUniquePtrType>::on_all_snapshot_references_deleted,
                                                      this,
-                                                     in_id))
+                                                     in_id),
+                                           m_defer_initialization)
                 );
 
                 vkgl_assert(new_object_ptr != nullptr);
@@ -623,6 +639,7 @@ vkgl_printf("this = %p", this);
         /* Private variables */
         std::unordered_map<GLuint, std::unique_ptr<GeneralObjectProps> > m_object_ptrs;
         mutable std::mutex m_registry_mutex;
+        const bool m_defer_initialization;
 
         friend ObjectReferenceType;
     };

@@ -922,7 +922,7 @@ void OpenGL::GLStateManager::init_texture_units()
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    const uint32_t n_texture_units = m_limits_ptr->get_max_texture_image_units();
+    const uint32_t n_texture_units = m_limits_ptr->get_max_combined_texture_image_units();
     vkgl_assert(n_texture_units != 0);
     auto           state_ptr       = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
 
@@ -933,6 +933,12 @@ void OpenGL::GLStateManager::init_texture_units()
 void OpenGL::GLStateManager::set_active_texture(const uint32_t& in_n_texture_unit)
 {
     FUN_ENTRY(DEBUG_DEPTH);
+
+    if (in_n_texture_unit >= m_limits_ptr->get_max_combined_texture_image_units())
+    {
+        set_error(OpenGL::ErrorCode::Invalid_Enum);
+        return;
+    }
     
     auto state_ptr = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
 
@@ -1608,6 +1614,12 @@ void OpenGL::GLStateManager::set_texture_binding(const uint32_t&              in
                                                  const GLuint&                in_texture_id)
 {
     FUN_ENTRY(DEBUG_DEPTH);
+
+    if (in_n_texture_unit >= m_limits_ptr->get_max_combined_texture_image_units())
+    {
+        set_error(OpenGL::ErrorCode::Invalid_Value);
+        return;
+    }
 
     auto state_ptr              = reinterpret_cast<OpenGL::ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot() );
     auto* texture_unit_state_ptr = &state_ptr->texture_image_units.at(in_n_texture_unit);

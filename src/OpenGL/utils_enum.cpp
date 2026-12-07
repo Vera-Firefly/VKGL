@@ -1856,6 +1856,7 @@ GLenum OpenGL::Utils::get_gl_enum_for_internal_format(const OpenGL::InternalForm
         case OpenGL::InternalFormat::RGB10_A2:       result = GL_RGB10_A2;       break;
         case OpenGL::InternalFormat::RGB10_A2UI:     result = GL_RGB10_A2UI;     break;
         case OpenGL::InternalFormat::RGB12:          result = GL_RGB12;          break;
+        case OpenGL::InternalFormat::RGB16:          result = GL_RGB16;          break;
         case OpenGL::InternalFormat::RGB16_SNorm:    result = GL_RGB16_SNORM;    break;
         case OpenGL::InternalFormat::RGB16F:         result = GL_RGB16F;         break;
         case OpenGL::InternalFormat::RGB16I:         result = GL_RGB16I;         break;
@@ -3158,6 +3159,7 @@ OpenGL::InternalFormat OpenGL::Utils::get_internal_format_for_gl_enum(const GLen
         case GL_RGB10_A2:       result = OpenGL::InternalFormat::RGB10_A2;       break;
         case GL_RGB10_A2UI:     result = OpenGL::InternalFormat::RGB10_A2UI;     break;
         case GL_RGB12:          result = OpenGL::InternalFormat::RGB12;          break;
+        case GL_RGB16:          result = OpenGL::InternalFormat::RGB16;          break;
         case GL_RGB16_SNORM:    result = OpenGL::InternalFormat::RGB16_SNorm;    break;
         case GL_RGB16F:         result = OpenGL::InternalFormat::RGB16F;         break;
         case GL_RGB16I:         result = OpenGL::InternalFormat::RGB16I;         break;
@@ -4689,10 +4691,7 @@ OpenGL::ShaderType OpenGL::Utils::get_shader_type_for_gl_enum(const GLenum& in_e
         case GL_GEOMETRY_SHADER: result = OpenGL::ShaderType::Geometry; break;
         case GL_VERTEX_SHADER:   result = OpenGL::ShaderType::Vertex;   break;
 
-        default:
-        {
-            vkgl_assert_fail();
-        }
+        default: break;
     }
 
     return result;

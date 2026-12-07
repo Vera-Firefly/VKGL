@@ -10,6 +10,7 @@
 #include "OpenGL/backend/vk_frame_graph_node.h"
 #include "OpenGL/types.h"
 #include <map>
+#include <deque>
 
 namespace OpenGL
 {
@@ -27,7 +28,6 @@ namespace OpenGL
                       VKGL::Fence*                      in_opt_fence_ptr);
         void retire_present(VKGL::Fence* target);
 
-        void on_buffer_deleted     (Anvil::Buffer* in_buffer_ptr);
         void on_image_deleted      (Anvil::Image*  in_image_ptr);
         void on_swapchain_recreated();
         void release_swapchain_image();
@@ -58,6 +58,7 @@ namespace OpenGL
             Anvil::AccessFlags access = Anvil::AccessFlagBits::NONE;
             Anvil::PipelineStageFlags stages = Anvil::PipelineStageFlagBits::TOP_OF_PIPE_BIT;
             uint32_t owning_queue_family_index;
+            std::weak_ptr<Anvil::Buffer> owner;
 
             BufferInfo()
                 :owning_queue_family_index(UINT32_MAX)
@@ -515,7 +516,7 @@ namespace OpenGL
         //< Each submission chain is therefore cached by storing a fence used for the last submission,
         //< along with all nodes that contributed to the submission. Once the fence is set, it is safe
         //< to release all objects.
-        std::vector<ActiveSubmission> m_active_submissions;
+        std::deque<ActiveSubmission> m_active_submissions;
 
         struct DescriptorPoolChunk {
             std::shared_ptr<Anvil::DescriptorPool> pool;

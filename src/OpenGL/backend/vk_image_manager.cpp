@@ -117,7 +117,7 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                         }
                         
                         {
-                            const auto max_dimension = std::max(texture_mip_state_ptr->width, texture_mip_state_ptr->height);
+                            const auto max_dimension = std::max({texture_mip_state_ptr->width, texture_mip_state_ptr->height, texture_mip_state_ptr->depth});
                             n_mipmaps = 1;
                             for (auto size = max_dimension; size > 1; size >>= 1) ++n_mipmaps;
                         }
@@ -452,14 +452,17 @@ Anvil::ImageUniquePtr OpenGL::VKImageManager::create_vk_image(const GLuint&     
             }
             
             cube = texture_target == TextureTarget::Cube_Map;
+            if (texture_target == TextureTarget::_3D) vk_image_type = Anvil::ImageType::_3D;
             gl_internal_format = texture_mip_states_ptr->at(0)->internal_format;
             width 				= texture_mip_states_ptr->at(0)->width;
             height 				= texture_mip_states_ptr->at(0)->height;
             depth 				= texture_mip_states_ptr->at(0)->depth;
             n_layers 			= layers;
-            n_mipmaps = (width > 1 || height > 1) ? 2 : 1;
+            n_mipmaps = (width > 1 || height > 1 || depth > 1) ? 2 : 1;
             n_samples 			= texture_mip_states_ptr->at(0)->samples;
             usage_flags			= OpenGL::VKUtils::get_image_usage_flags_for_gl_internal_format(gl_internal_format);
+            if (vk_image_type == Anvil::ImageType::_3D)
+                usage_flags = Anvil::ImageUsageFlagBits::SAMPLED_BIT | Anvil::ImageUsageFlagBits::TRANSFER_SRC_BIT | Anvil::ImageUsageFlagBits::TRANSFER_DST_BIT;
         
         }
         else
@@ -610,8 +613,16 @@ Anvil::ImageViewUniquePtr OpenGL::VKImageManager::create_vk_image_view(const GLu
     };
     const bool cube = in_image_ptr->get_create_info_ptr()->get_n_layers() == 6 &&
         (in_image_ptr->get_create_info_ptr()->get_create_flags() & Anvil::ImageCreateFlagBits::CUBE_COMPATIBLE_BIT) != 0;
-    const auto create_view = cube ? &Anvil::ImageViewCreateInfo::create_cube_map : &Anvil::ImageViewCreateInfo::create_2D;
-    create_info_ptr = create_view(device_ptr,
+    if (in_image_ptr->get_create_info_ptr()->get_type() == Anvil::ImageType::_3D) {
+        create_info_ptr = Anvil::ImageViewCreateInfo::create_3D(device_ptr, in_image_ptr, base_level, level_count,
+            format_aspects, format,
+            texture_state ? swizzle(texture_state->swizzle_r) : Anvil::ComponentSwizzle::IDENTITY,
+            texture_state ? swizzle(texture_state->swizzle_g) : Anvil::ComponentSwizzle::IDENTITY,
+            texture_state ? swizzle(texture_state->swizzle_b) : Anvil::ComponentSwizzle::IDENTITY,
+            texture_state ? swizzle(texture_state->swizzle_a) : Anvil::ComponentSwizzle::IDENTITY);
+    } else {
+        const auto create_view = cube ? &Anvil::ImageViewCreateInfo::create_cube_map : &Anvil::ImageViewCreateInfo::create_2D;
+        create_info_ptr = create_view(device_ptr,
                                                              in_image_ptr,
                                                              0,                 /*in_n_base_layer*/
                                                              base_level,
@@ -622,6 +633,7 @@ Anvil::ImageViewUniquePtr OpenGL::VKImageManager::create_vk_image_view(const GLu
                                                              texture_state ? swizzle(texture_state->swizzle_g) : Anvil::ComponentSwizzle::IDENTITY,
                                                              texture_state ? swizzle(texture_state->swizzle_b) : Anvil::ComponentSwizzle::IDENTITY,
                                                              texture_state ? swizzle(texture_state->swizzle_a) : Anvil::ComponentSwizzle::IDENTITY);
+    }
 
     vkgl_assert(create_info_ptr != nullptr);
 

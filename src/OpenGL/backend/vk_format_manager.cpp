@@ -376,7 +376,7 @@ Anvil::Format OpenGL::VKFormatManager::get_best_fit_anvil_format(const OpenGL::I
             const Anvil::FormatFeatureFlags image_features(static_cast<Anvil::FormatFeatureFlagBits>(
                 in_format_features.get_vk() & ~buffer_features.get_vk()));
             if ((current_format_props.buffer_capabilities & buffer_features) != buffer_features ||
-                ((current_format_props.linear_tiling_capabilities | current_format_props.optimal_tiling_capabilities) & image_features) != image_features)
+                (current_format_props.optimal_tiling_capabilities & image_features) != image_features)
             {
                 /* The device does not provide sufficient caps for current format. Move on */
                 candidate_formats.erase(candidate_formats.begin() + n_candidate_format);

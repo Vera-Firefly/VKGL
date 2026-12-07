@@ -14,6 +14,8 @@
 #include "OpenGL/frontend/gl_vao_manager.h"
 #include "OpenGL/perf_scope.h"
 #include "OpenGL/vertex_input_conversion.h"
+#include "OpenGL/shader_cache.h"
+#include "Anvil/include/wrappers/pipeline_cache.h"
 
 
 OpenGL::VKGFXPipelineManager::GLState::GLState()
@@ -185,6 +187,7 @@ Anvil::GraphicsPipelineCreateInfoUniquePtr OpenGL::VKGFXPipelineManager::GFXPipe
     
     Anvil::GraphicsPipelineCreateInfoUniquePtr result_ptr;
     SPIRVBlobID          					spirv_blob_id = UINT32_MAX;
+    VertexInputConversion::Locations integer_inputs;
 
     /* Spawn a create info instance for the pipeline */
     {
@@ -213,6 +216,7 @@ Anvil::GraphicsPipelineCreateInfoUniquePtr OpenGL::VKGFXPipelineManager::GFXPipe
         in_spirv_manager_ptr->get_shader_module_ptr(spirv_blob_id,
                                                     OpenGL::ShaderType::Vertex,
                                                    &vs_sm_ptr);
+        integer_inputs = VertexInputConversion::integer_inputs(vs_sm_ptr->get_spirv_blob());
 
         const OpenGL::VertexArrayObjectState* vao = nullptr;
         in_vao_manager_ptr->get_vao_state_ptr(gl_state.vao_reference_payload.id, &gl_state.vao_reference_payload.time_marker, &vao);
@@ -313,7 +317,9 @@ Anvil::GraphicsPipelineCreateInfoUniquePtr OpenGL::VKGFXPipelineManager::GFXPipe
         {
             const auto& current_binding   = vao_state_ptr->vertex_attribute_arrays.at(n_binding);
             if (!current_binding.enabled) {
-                const auto type = gl_state.vertex_constant_types.at(n_binding);
+                const auto input = integer_inputs.find(n_binding);
+                const auto type = input == integer_inputs.end() ? GetSetArgumentType::Float :
+                    input->second ? GetSetArgumentType::Int : GetSetArgumentType::Unsigned_Int;
                 const auto format = type == GetSetArgumentType::Int ? Anvil::Format::R32G32B32A32_SINT :
                     type == GetSetArgumentType::Unsigned_Int ? Anvil::Format::R32G32B32A32_UINT : Anvil::Format::R32G32B32A32_SFLOAT;
                 const Anvil::VertexInputAttribute attribute(n_binding, format, 0);
@@ -805,14 +811,64 @@ OpenGL::VKGFXPipelineManager::VKGFXPipelineManager(IBackend*                    
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    /* Stub */
+    const auto device = m_backend_ptr->get_device_ptr();
+    const auto& props = *device->get_physical_device_properties().core_vk1_0_properties_ptr;
+    ShaderCache::Writer key;
+    key(std::string("VKGL-pipelines-1"));
+    key(props.vendor_id); key(props.device_id); key(props.driver_version);
+    key.bytes.append(reinterpret_cast<const char*>(props.pipeline_cache_uuid), VK_UUID_SIZE);
+    m_pipeline_cache_key = std::move(key.bytes);
+    std::string payload;
+    if (ShaderCache::load(m_pipeline_cache_key, payload) && payload.size() >= 32) {
+        uint32_t header[4];
+        std::memcpy(header, payload.data(), sizeof(header));
+        if (header[0] >= 32 && header[0] <= payload.size() && header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+            header[2] == props.vendor_id && header[3] == props.device_id &&
+            std::memcmp(payload.data() + 16, props.pipeline_cache_uuid, VK_UUID_SIZE) == 0) {
+            VkPipelineCacheCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+            info.initialDataSize = payload.size();
+            info.pInitialData = payload.data();
+            VkPipelineCache source = VK_NULL_HANDLE;
+            if (Anvil::Vulkan::vkCreatePipelineCache(device->get_device_vk(), &info, nullptr, &source) == VK_SUCCESS) {
+                const auto cache = device->get_pipeline_cache();
+                cache->lock();
+                const auto result = Anvil::Vulkan::vkMergePipelineCaches(device->get_device_vk(), cache->get_pipeline_cache(), 1, &source);
+                cache->unlock();
+                Anvil::Vulkan::vkDestroyPipelineCache(device->get_device_vk(), source, nullptr);
+                if (result == VK_SUCCESS) std::fprintf(stderr, "[VKGL cache] pipeline hit bytes=%zu\n", payload.size());
+            }
+        }
+    }
 }
 
 OpenGL::VKGFXPipelineManager::~VKGFXPipelineManager()
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    /* Stub */
+    checkpoint_cache(true);
+}
+
+void OpenGL::VKGFXPipelineManager::checkpoint_cache(bool force)
+{
+    if (!m_pipeline_cache_dirty || (!force && std::chrono::steady_clock::now() - m_last_cache_store < std::chrono::seconds(5))) return;
+    const auto cache = m_backend_ptr->get_device_ptr()->get_pipeline_cache();
+    size_t size = 0;
+    std::string payload;
+    cache->lock();
+    bool valid = cache->get_data(&size, nullptr) && size > 32 && size <= ShaderCache::max_record_size - m_pipeline_cache_key.size() - 20;
+    if (valid) {
+        payload.resize(size);
+        valid = cache->get_data(&size, payload.data());
+        payload.resize(size);
+    }
+    cache->unlock();
+    if (valid) {
+        ShaderCache::store(m_pipeline_cache_key, payload);
+        std::fprintf(stderr, "[VKGL cache] pipeline stored bytes=%zu\n", payload.size());
+        m_pipeline_cache_dirty = false;
+    }
+    m_last_cache_store = std::chrono::steady_clock::now();
 }
 
 OpenGL::VKGFXPipelineManagerUniquePtr OpenGL::VKGFXPipelineManager::create(IBackend*                     in_backend_ptr,
@@ -903,6 +959,7 @@ OpenGL::GFXPipelineID OpenGL::VKGFXPipelineManager::get_pipeline_id(const OpenGL
                 vkgl_assert(result != UINT32_MAX);
 
                 m_gfx_pipeline_props_map[gl_state_hash][rp_hash][in_subpass_id][static_cast<uint32_t>(in_primitive_topology)] = std::move(new_pipeline_props_ptr);
+                m_pipeline_cache_dirty = true;
             }
         }
         if (n_iteration == 0)

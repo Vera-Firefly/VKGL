@@ -888,7 +888,9 @@ OpenGL::FramebufferStatus OpenGL::Context::check_framebuffer_status(const OpenGL
             width = mip.width; height = mip.height; count = mip.samples; format = mip.internal_format;
             TextureTarget target;
             m_gl_texture_manager_ptr->get_texture_target(id, &target);
-            if (target != TextureTarget::_2D && target != TextureTarget::Rectangle) return FramebufferStatus::Unsupported;
+            if (target != TextureTarget::_2D && target != TextureTarget::Rectangle) {
+                return FramebufferStatus::Unsupported;
+            }
         } else return FramebufferStatus::Incomplete_Attachment;
         if (!width || !height || format == InternalFormat::Unknown) return FramebufferStatus::Incomplete_Attachment;
         if (attachment.layered) return FramebufferStatus::Unsupported;
@@ -912,26 +914,20 @@ OpenGL::FramebufferStatus OpenGL::Context::check_framebuffer_status(const OpenGL
     status = validate(state->stencil_attachment, false, true);
     if (status != FramebufferStatus::Complete) return status;
     if (!any) return FramebufferStatus::Incomplete_Missing_Attachment;
-    for (auto buffer : state->draw_buffer_per_color_output) {
-        if (buffer == DrawBuffer::None) continue;
-        const auto index = int(buffer) - int(DrawBuffer::Color_Attachment0);
-        if (index < 0 || size_t(index) >= state->color_attachments.size() ||
-            state->color_attachments[index].type == FramebufferAttachmentObjectType::None)
-            return FramebufferStatus::Incomplete_Draw_Buffer;
-    }
-    if (state->read_buffer != ReadBuffer::None) {
-        const auto index = int(state->read_buffer) - int(ReadBuffer::Color_Attachment0);
-        if (index < 0 || size_t(index) >= state->color_attachments.size() ||
-            state->color_attachments[index].type == FramebufferAttachmentObjectType::None)
-            return FramebufferStatus::Incomplete_Read_Buffer;
-    }
+    // Apply the relaxed draw/read buffer completeness rules from ARB_ES2_compatibility.
     return FramebufferStatus::Complete;
 }
 
 void OpenGL::Context::clear(const OpenGL::ClearBufferBits& in_buffers_to_clear)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
+
+    if (check_framebuffer_status(FramebufferTarget::Draw_Framebuffer) != FramebufferStatus::Complete)
+    {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Framebuffer_Operation);
+        return;
+    }
+
     vkgl_assert(m_backend_gl_callbacks_ptr != nullptr);
 
     m_backend_gl_callbacks_ptr->clear(in_buffers_to_clear);
@@ -1428,6 +1424,11 @@ end:
 GLuint OpenGL::Context::create_shader(const OpenGL::ShaderType& in_type)
 {
     FUN_ENTRY(DEBUG_DEPTH);
+
+    if (in_type == ShaderType::Unknown) {
+        m_gl_state_manager_ptr->set_error(ErrorCode::Invalid_Enum);
+        return 0;
+    }
     
     GLuint result_id = 0;
 
@@ -1473,8 +1474,7 @@ void OpenGL::Context::delete_buffers(const GLsizei&  in_n,
     {
         if (m_gl_buffer_manager_ptr->is_alive_id(in_ids_ptr[n]) )
         {
-            // The backend needs the frontend object's creation time before
-            // delete_ids can release its final descriptor.
+            // Release CPU mapping state before deleting the frontend descriptor.
             m_backend_gl_callbacks_ptr->on_objects_destroyed(OpenGL::ObjectType::Buffer, 1, in_ids_ptr + n);
             result = m_gl_buffer_manager_ptr->delete_ids(1,
                                                          in_ids_ptr + n);
@@ -1658,8 +1658,12 @@ void OpenGL::Context::delete_vertex_arrays(const GLsizei& in_n,
         	n < in_n;
         	n++)
     {
-        if (m_gl_vao_manager_ptr->is_alive_id(in_arrays_ptr[n]) )
+        const auto id = in_arrays_ptr[n];
+        if (id != 0 && m_gl_vao_manager_ptr->has_object(id) &&
+            !m_gl_vao_manager_ptr->is_object_deleted(id))
         {
+            if (m_gl_state_manager_ptr->get_bound_vertex_array_object()->get_payload().id == id)
+                bind_vertex_array(0);
             m_gl_vao_manager_ptr->delete_ids(1,
                                              in_arrays_ptr + n);
         

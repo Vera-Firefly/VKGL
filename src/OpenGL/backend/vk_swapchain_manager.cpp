@@ -195,7 +195,7 @@ bool OpenGL::VKSwapchainManager::create_ds_image_views(const Anvil::Format&     
                                                                              Anvil::ImageType::_2D,
                                                                              in_format,
                                                                              Anvil::ImageTiling::OPTIMAL,
-                                                                             Anvil::ImageUsageFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT,
+                                                                             Anvil::ImageUsageFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT | Anvil::ImageUsageFlagBits::TRANSFER_DST_BIT,
                                                                              in_width,
                                                                              in_height,
                                                                              1, /* in_base_mipmap_depth */

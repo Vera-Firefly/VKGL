@@ -1,6 +1,13 @@
 #include "OpenGL/frontend/gl_texture_manager.h"
+#include "OpenGL/frontend/gl_buffer_manager.h"
+#include "OpenGL/frontend/gl_framebuffer_manager.h"
+#include "OpenGL/frontend/gl_renderbuffer_manager.h"
+#include "OpenGL/frontend/gl_state_manager.h"
+#include "OpenGL/frontend/gl_vao_manager.h"
 #include "OpenGL/texture_target.h"
 #include "OpenGL/converters.h"
+#include "OpenGL/frontend/gl_formats.h"
+#include "OpenGL/utils_enum.h"
 #include <cassert>
 #include <cstdlib>
 #include <cstdio>
@@ -26,12 +33,12 @@ public:
     uint32_t get_max_color_texture_samples() const override { return 16; }
     uint32_t get_max_combined_fragment_uniform_components() const override { return 16; }
     uint32_t get_max_combined_geometry_uniform_components() const override { return 16; }
-    uint32_t get_max_combined_texture_image_units() const override { return 16; }
+    uint32_t get_max_combined_texture_image_units() const override { return 48; }
     uint32_t get_max_combined_vertex_uniform_components() const override { return 16; }
     uint32_t get_max_combined_uniform_blocks() const override { return 16; }
     uint32_t get_max_cube_map_texture_size() const override { return 16; }
     uint32_t get_max_depth_texture_samples() const override { return 16; }
-    uint32_t get_max_draw_buffers() const override { return 16; }
+    uint32_t get_max_draw_buffers() const override { return 8; }
     uint32_t get_max_elements_indices() const override { return 16; }
     uint32_t get_max_elements_vertices() const override { return 16; }
     uint32_t get_max_fragment_input_components() const override { return 16; }
@@ -77,7 +84,108 @@ public:
     uint32_t get_uniform_buffer_offset_alignment() const override { return 16; }
 };
 
+class Surface final : public VKGL::IWSIContext {
+    uint32_t version = 3, zero = 0;
+    int interval = 1;
+    bool disabled = false;
+    VKGL::PixelFormatRequirements format{};
+public:
+    const uint32_t& get_major_version() const override { return version; }
+    const uint32_t& get_minor_version() const override { return zero; }
+    const uint32_t& get_n_layer_plane() const override { return zero; }
+    void get_rendering_surface_size(uint32_t* width, uint32_t* height) const override { *width = *height = 64; }
+    const VKGL::PixelFormatRequirements& get_pixel_format_requirements() const override { return format; }
+    const int& get_swap_interval() const override { return interval; }
+    const bool& is_debug_context() const override { return disabled; }
+    const bool& is_forward_compatible_context() const override { return disabled; }
+};
+
+class Managers final : public OpenGL::IContextObjectManagers {
+public:
+    OpenGL::GLBufferManagerUniquePtr buffers = OpenGL::GLBufferManager::create();
+    OpenGL::GLFramebufferManagerUniquePtr framebuffers;
+    OpenGL::GLRenderbufferManagerUniquePtr renderbuffers = OpenGL::GLRenderbufferManager::create();
+    OpenGL::GLVAOManagerUniquePtr vaos;
+    OpenGL::GLTextureManager* textures = nullptr;
+    OpenGL::GLBufferManager* get_buffer_manager_ptr() const override { return buffers.get(); }
+    OpenGL::GLFramebufferManager* get_framebuffer_manager_ptr() const override { return framebuffers.get(); }
+    OpenGL::GLLimits* get_limits_ptr() const override { return nullptr; }
+    OpenGL::GLProgramManager* get_program_manager_ptr() const override { return nullptr; }
+    OpenGL::GLRenderbufferManager* get_renderbuffer_manager_ptr() const override { return renderbuffers.get(); }
+    OpenGL::GLShaderManager* get_shader_manager_ptr() const override { return nullptr; }
+    OpenGL::GLStateManager* get_state_manager_ptr() const override { return nullptr; }
+    OpenGL::GLTextureManager* get_texture_manager_ptr() const override { return textures; }
+    OpenGL::GLVAOManager* get_vao_manager_ptr() const override { return vaos.get(); }
+    OpenGL::GLCompatibilityManager* get_compatibility_manager_ptr() const override { return nullptr; }
+};
+
 int main() {
+    {
+        Limits limits;
+        Surface surface;
+        Managers managers;
+        managers.framebuffers = OpenGL::GLFramebufferManager::create(&limits, &surface, &managers);
+        auto fb_textures = OpenGL::GLTextureManager::create(&limits);
+        managers.textures = fb_textures.get();
+        GLuint fb = 0, texture = 0;
+        managers.framebuffers->generate_ids(1, &fb);
+        fb_textures->generate_ids(1, &texture);
+        assert(managers.framebuffers->mark_id_as_alive(fb));
+        assert(fb_textures->mark_id_as_alive(texture));
+        fb_textures->on_texture_bound_to_target(texture, OpenGL::TextureTarget::_2D);
+        for (auto attachment : {OpenGL::FramebufferAttachmentPoint::Color_Attachment0,
+                                OpenGL::FramebufferAttachmentPoint::Depth_Stencil_Attachment}) {
+            assert(managers.framebuffers->set_attachment_texture_2D(fb, attachment, OpenGL::TextureTarget::_2D,
+                fb_textures->acquire_current_latest_snapshot_reference(texture), 0));
+            auto snapshot = managers.framebuffers->acquire_current_latest_snapshot_reference(fb);
+            const auto& marker = snapshot->get_payload().time_marker;
+            const auto* old_fb = managers.framebuffers->get_framebuffer_state(fb, &marker);
+            assert(managers.framebuffers->set_attachment_texture_2D(fb, attachment, OpenGL::TextureTarget::_2D,
+                fb_textures->acquire_current_latest_snapshot_reference(0), 0));
+            const auto* detached = managers.framebuffers->get_framebuffer_state(fb, nullptr);
+            if (attachment == OpenGL::FramebufferAttachmentPoint::Color_Attachment0) {
+                assert(old_fb->color_attachments[0].texture_reference_ptr->get_payload().id == texture);
+                assert(detached->color_attachments[0].type == OpenGL::FramebufferAttachmentObjectType::None);
+                assert(!detached->color_attachments[0].texture_reference_ptr);
+            } else {
+                assert(old_fb->depth_attachment.texture_reference_ptr->get_payload().id == texture);
+                assert(old_fb->stencil_attachment.texture_reference_ptr->get_payload().id == texture);
+                assert(detached->depth_attachment.type == OpenGL::FramebufferAttachmentObjectType::None);
+                assert(detached->stencil_attachment.type == OpenGL::FramebufferAttachmentObjectType::None);
+                assert(!detached->depth_attachment.texture_reference_ptr && !detached->stencil_attachment.texture_reference_ptr);
+            }
+        }
+        managers.framebuffers->delete_ids(1, &fb);
+        managers.vaos = OpenGL::GLVAOManager::create(&limits, &managers);
+        OpenGL::GLStateManager state(&limits, &managers, &surface);
+        assert(state.get_state()->texture_image_units.size() == 48);
+        for (uint32_t unit : {0u, 15u, 16u, 31u, 47u}) {
+            state.set_active_texture(unit);
+            state.set_texture_binding(unit, OpenGL::TextureTarget::_2D, unit + 100);
+            assert(state.get_state()->active_texture_unit == unit);
+            assert(state.get_state()->texture_image_units.at(unit).binding_2d == unit + 100);
+            assert(state.get_error() == OpenGL::ErrorCode::No_Error);
+        }
+        for (uint32_t unit : {48u, UINT32_MAX}) {
+            state.set_active_texture(unit);
+            assert(state.get_error() == OpenGL::ErrorCode::Invalid_Enum);
+            assert(state.get_state()->active_texture_unit == 47);
+            state.set_texture_binding(unit, OpenGL::TextureTarget::_2D, 999);
+            assert(state.get_error() == OpenGL::ErrorCode::Invalid_Value);
+            assert(state.get_state()->texture_image_units.at(47).binding_2d == 147);
+        }
+    }
+    {
+        const auto format = OpenGL::Utils::get_internal_format_for_gl_enum(GL_RGB16);
+        assert(format == OpenGL::InternalFormat::RGB16);
+        assert(OpenGL::Utils::get_gl_enum_for_internal_format(format) == GL_RGB16);
+        assert(OpenGL::GLFormats::is_sized_internal_format(format));
+        assert(OpenGL::GLFormats::get_format_data_type_for_non_base_internal_format(format) == OpenGL::FormatDataType::UNorm);
+        uint32_t rgba[4] = {}, ds[2] = {}, shared = 0;
+        assert(OpenGL::GLFormats::get_per_component_bit_size_for_sized_internal_format(format, rgba, ds, &shared));
+        assert(rgba[0] == 16 && rgba[1] == 16 && rgba[2] == 16 && rgba[3] == 0);
+        assert(ds[0] == 0 && ds[1] == 0 && shared == 0);
+    }
     {
         const uint64_t values[] = {0, 64, 256, INT32_MAX, uint64_t(INT32_MAX) + 1, UINT64_MAX};
         const int32_t signed_expected[] = {0, 64, 256, INT32_MAX, INT32_MAX, INT32_MAX};
@@ -102,7 +210,7 @@ int main() {
         assert(textures->generate_samplers(2, samplers) == ErrorCode::No_Error);
         assert(samplers[0] && samplers[1] && samplers[0] != samplers[1]);
         assert(textures->is_sampler(samplers[0]) && !textures->is_sampler(0));
-        assert(textures->bind_sampler(16, samplers[0]) == ErrorCode::Invalid_Value);
+        assert(textures->bind_sampler(48, samplers[0]) == ErrorCode::Invalid_Value);
         assert(textures->bind_sampler(0, UINT32_MAX) == ErrorCode::Invalid_Operation);
         assert(textures->bind_sampler(0, samplers[0]) == ErrorCode::No_Error);
         assert(textures->bind_sampler(1, samplers[1]) == ErrorCode::No_Error);

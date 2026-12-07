@@ -93,7 +93,8 @@ OpenGL::VKBufferReferenceUniquePtr OpenGL::VKBufferManager::acquire_object(const
         new OpenGL::VKBufferReference(OpenGL::VKBufferPayload(in_id,
                                                               in_frontend_object_creation_time,
                                                               ref_buffer_ptr,
-                                                              in_buffer_time_marker),
+                                                              in_buffer_time_marker,
+                                                              buffer_data_ptr->buffer_map.at(in_buffer_time_marker)->buffer_ptr),
                                       [this, buffer_data_ptr](OpenGL::VKBufferReference* reference) {
                                           on_reference_created(buffer_data_ptr, reference);
                                       },
@@ -229,7 +230,7 @@ bool OpenGL::VKBufferManager::destroy_object(const GLuint&             in_id,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    /* NOTE: This function is only called from within the rendering context thread */
+    /* Final frontend references may be released by the scheduler. */
     std::lock_guard<std::mutex> lock           (m_mutex);
     const auto                  buffer_map_key (BufferMapKey(in_id, in_frontend_object_creation_time) );
     auto                        buffer_iterator(m_buffers.find(buffer_map_key) );

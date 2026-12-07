@@ -467,8 +467,11 @@ bool OpenGL::GLFramebufferManager::set_attachment_texture_2D(const GLuint&      
     auto fb_ptr = get_framebuffer_ptr(in_id,
                                       nullptr); /* in_opt_time_marker_ptr */
     bool result = false;
+    bool changed = false;
 
     vkgl_assert(fb_ptr != nullptr);
+    if (static_cast<uint32_t>(in_attachment) > static_cast<uint32_t>(FramebufferAttachmentPoint::Stencil_Attachment))
+        return false;
     if (fb_ptr != nullptr)
     {
         auto n_attachment          = (static_cast<uint32_t>(in_attachment) - static_cast<uint32_t>(OpenGL::FramebufferAttachmentPoint::Color_Attachment0) );
@@ -507,17 +510,24 @@ bool OpenGL::GLFramebufferManager::set_attachment_texture_2D(const GLuint&      
                 }
             }
     
-            if ( attachment_props->type                  != OpenGL::FramebufferAttachmentObjectType::Texture_2D ||
+            if (!in_texture_ptr || in_texture_ptr->get_payload().id == 0) {
+                if (attachment_props->type != FramebufferAttachmentObjectType::None) {
+                    *attachment_props = FramebufferAttachmentPointState();
+                    changed = true;
+                }
+            } else if ( attachment_props->type                  != OpenGL::FramebufferAttachmentObjectType::Texture_2D ||
                  attachment_props->texture_cube_map_face != texture_cube_map_face                               ||
                 *attachment_props->texture_reference_ptr != *in_texture_ptr                                     ||
                  attachment_props->texture_level         != in_level)
             {
                 attachment_props->type                  = OpenGL::FramebufferAttachmentObjectType::Texture_2D;
                 attachment_props->texture_cube_map_face = texture_cube_map_face;
-                attachment_props->texture_reference_ptr = std::move(in_texture_ptr);
+                attachment_props->renderbuffer_reference_ptr.reset();
+                attachment_props->texture_reference_ptr = is_both_depth_stencil ? in_texture_ptr->clone() : std::move(in_texture_ptr);
                 attachment_props->texture_level         = in_level;
-    
-                update_last_modified_time(in_id);
+                attachment_props->texture_layer         = 0;
+                attachment_props->layered               = false;
+                changed = true;
             }
             
             if (is_both_depth_stencil)
@@ -531,6 +541,7 @@ bool OpenGL::GLFramebufferManager::set_attachment_texture_2D(const GLuint&      
             }
         }
 
+        if (changed) update_last_modified_time(in_id);
         result = true;
     }
 

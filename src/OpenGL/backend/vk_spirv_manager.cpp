@@ -20,9 +20,12 @@
 #include "OpenGL/utils_enum.h"
 #include "OpenGL/shader_source.h"
 #include "OpenGL/program_cache.h"
+#include "OpenGL/spirv_struct_return.h"
 #include "vkgl_limits.h"
 
 #include <regex>
+#include <map>
+#include <set>
 
 #ifdef max
     #undef max
@@ -106,7 +109,7 @@ void OpenGL::VKSPIRVManager::release_frontend_references()
 std::string OpenGL::VKSPIRVManager::shader_cache_key(const char* category) const
 {
     ShaderCache::Writer key;
-    key(std::string("VKGL-shaders-1-" __DATE__ "-" __TIME__));
+    key(std::string("VKGL-shaders-7"));
     key(std::string(category));
     const auto compiler = glslang::GetVersion();
     key(compiler.major); key(compiler.minor); key(compiler.patch);
@@ -159,8 +162,8 @@ void OpenGL::VKSPIRVManager::compile_shader(ShaderData* in_shader_data_ptr, bool
     patch_glsl_code(in_shader_data_ptr,
                     glsl_code);
     // Vulkan GLSL names the vertex and instance built-ins differently.
-    glsl_code = std::regex_replace(glsl_code, std::regex("\\bgl_VertexID\\b"), "gl_VertexIndex");
-    glsl_code = std::regex_replace(glsl_code, std::regex("\\bgl_InstanceID\\b"), "gl_InstanceIndex");
+    glsl_code = std::regex_replace(glsl_code, OpenGL::ShaderSource::cached_regex("\\bgl_VertexID\\b"), "gl_VertexIndex");
+    glsl_code = std::regex_replace(glsl_code, OpenGL::ShaderSource::cached_regex("\\bgl_InstanceID\\b"), "gl_InstanceIndex");
 
     // glslang retains the string pointer array until parse() returns.
     const char* glsl_code_raw_ptr = glsl_code.c_str();
@@ -794,6 +797,10 @@ OpenGL::VariableType OpenGL::VKSPIRVManager::get_variable_type_for_glslang_type(
                 result = sampler.type == glslang::EbtInt ? VariableType::IsamplerBuffer :
                     sampler.type == glslang::EbtUint ? VariableType::UsamplerBuffer : VariableType::SamplerBuffer;
             }
+            else if (sampler.dim == glslang::Esd3D && !sampler.arrayed && !sampler.ms) {
+                result = sampler.type == glslang::EbtInt ? VariableType::Isampler3D :
+                    sampler.type == glslang::EbtUint ? VariableType::Usampler3D : VariableType::Sampler3D;
+            }
             break;
         }
 
@@ -1145,6 +1152,8 @@ vkgl_printf(">>>>LINK_LOG>>>>\n%s\n>>>>>>>>", in_program_data_ptr->link_log.c_st
     resources.assign = true;
     for (const auto& shader : link_shaders)
         glslang_program_ptr->getIntermediate(OpenGL::Utils::get_sh_language_for_opengl_shader_type(shader->type))->getTreeRoot()->traverse(&resources);
+    for (const auto& shader : link_shaders)
+        remove_unused_symbols(*glslang_program_ptr->getIntermediate(OpenGL::Utils::get_sh_language_for_opengl_shader_type(shader->type)));
     const auto first_stage = OpenGL::Utils::get_sh_language_for_opengl_shader_type(link_shaders.front()->type);
     glslang::TDefaultGlslIoResolver interface_resolver(*glslang_program_ptr->getIntermediate(first_stage));
     glslang::TGlslIoMapper interface_mapper;
@@ -1153,6 +1162,58 @@ vkgl_printf(">>>>LINK_LOG>>>>\n%s\n>>>>>>>>", in_program_data_ptr->link_log.c_st
         in_program_data_ptr->link_log = glslang_program_ptr->getInfoLog();
         fail_link();
         return;
+    }
+
+    // SPIR-V retains interfaces referenced in constant branches that the live IO mapper skips.
+    struct CompleteInterfaces : glslang::TIntermTraverser {
+        std::map<unsigned, std::map<std::string, unsigned>> locations;
+        std::map<unsigned, std::set<unsigned>> occupied;
+        EShLanguage stage = EShLangVertex;
+        bool geometry = false, assign = false;
+        void visitSymbol(glslang::TIntermSymbol* symbol) override {
+            auto& type = symbol->getWritableType();
+            type.adoptImplicitArraySizes(false);
+            auto& q = type.getQualifier();
+            if (q.storage != glslang::EvqVaryingIn && q.storage != glslang::EvqVaryingOut) return;
+            if (type.isBuiltIn() || (type.isStruct() && !type.getStruct()->empty() && (*type.getStruct())[0].type->isBuiltIn())) return;
+            const bool input = q.storage == glslang::EvqVaryingIn;
+            const unsigned edge = stage == EShLangVertex ? (input ? 0 : 1) :
+                                  stage == EShLangGeometry ? (input ? 1 : 2) : (input ? (geometry ? 2 : 1) : 3);
+            const std::string name = symbol->getAccessName().c_str();
+            const unsigned span = std::max(1, glslang::TIntermediate::computeTypeLocationSize(type, stage));
+            if (!assign) {
+                if (q.hasLocation()) {
+                    locations[edge][name] = q.layoutLocation;
+                    for (unsigned i = 0; i < span; ++i) occupied[edge].insert(q.layoutLocation + i);
+                }
+                return;
+            }
+            if (q.hasLocation()) return;
+            auto& mapped = locations[edge];
+            auto found = mapped.find(name);
+            if (found == mapped.end()) {
+                unsigned location = 0;
+                for (;;) {
+                    bool free = true;
+                    for (unsigned i = 0; i < span; ++i) free = free && occupied[edge].count(location + i) == 0;
+                    if (free) break;
+                    ++location;
+                }
+                found = mapped.emplace(name, location).first;
+                for (unsigned i = 0; i < span; ++i) occupied[edge].insert(location + i);
+            }
+            q.layoutLocation = found->second;
+        }
+    } complete_interfaces;
+    complete_interfaces.geometry = glslang_program_ptr->getIntermediate(EShLangGeometry) != nullptr;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        complete_interfaces.assign = pass != 0;
+        for (auto stage : {EShLangVertex, EShLangGeometry, EShLangFragment}) {
+            auto intermediate = glslang_program_ptr->getIntermediate(stage);
+            if (!intermediate) continue;
+            complete_interfaces.stage = stage;
+            intermediate->getTreeRoot()->traverse(&complete_interfaces);
+        }
     }
 
     if (!glslang_program_ptr->buildReflection() )
@@ -1176,6 +1237,8 @@ vkgl_printf(">>>>LINK_LOG>>>>\n%s\n>>>>>>>>", in_program_data_ptr->link_log.c_st
                                   result_spirv_blob_u32,
                                   nullptr,
                                   &spv_options);
+
+            result_spirv_blob_u32 = SPIRV::lower_structure_returns(result_spirv_blob_u32);
 
             if (result_spirv_blob_u32.size() == 0)
             {
@@ -1254,64 +1317,24 @@ vkgl_printf(">>>>LINK_LOG>>>>\n%s\n>>>>>>>>", in_program_data_ptr->link_log.c_st
 
 void OpenGL::VKSPIRVManager::remove_unused_symbols(glslang::TIntermediate& in_intermediate) const
 {
-    FUN_ENTRY(DEBUG_DEPTH);
-    
-    {
-    	struct RemoveUnusedSymbolsTraverser : glslang::TIntermTraverser {
-            virtual void visitSymbol(glslang::TIntermSymbol* in_symbol)
-            {
-            	if (!m_is_processing_functions)
-            	{
-            	
-            	}
-            	else
-            	{
-            	
-            	}
-            }
-
-            RemoveUnusedSymbolsTraverser(glslang::TIntermediate& in_intermediate)
-            	:TIntermTraverser				(),
-            	m_is_processing_functions(true),
-            	m_intermediate				(in_intermediate)
-            {
-            	/* Stub */
-            }
-            
-            void set_is_processing_functions(bool in_is_processing_functions)
-            {
-            	m_is_processing_functions = in_is_processing_functions;
-            }
-            
-            void do_remove(void)
-            {
-            	if (m_is_processing_functions)
-            	{
-            	
-            	}
-            	else
-            	{
-            	
-            	}
-            }
-            
-            bool 					m_is_processing_functions;
-            glslang::TIntermediate& m_intermediate;
-            std::unordered_set<std::string> m_used_function_names;
-            std::unordered_set<std::string> m_used_variable_names;
-        };
-        
-        RemoveUnusedSymbolsTraverser it(in_intermediate);
-        auto 							tree_root = in_intermediate.getTreeRoot();
-        
-        it.set_is_processing_functions(true);
-        tree_root->traverse(&it);
-        
-        it.set_is_processing_functions(false);
-        tree_root->traverse(&it);
-        
-        it.do_remove();
-    }
+    struct References : glslang::TIntermTraverser {
+        std::set<long long> ids;
+        void visitSymbol(glslang::TIntermSymbol* symbol) override { ids.insert(symbol->getId()); }
+        bool visitAggregate(glslang::TVisit, glslang::TIntermAggregate* node) override {
+            return node->getOp() != glslang::EOpLinkerObjects;
+        }
+    } references;
+    auto root = in_intermediate.getTreeRoot();
+    if (!root) return;
+    root->traverse(&references);
+    auto& objects = in_intermediate.findLinkerObjects()->getSequence();
+    objects.erase(std::remove_if(objects.begin(), objects.end(), [&](TIntermNode* node) {
+        const auto symbol = node->getAsSymbolNode();
+        if (!symbol) return false;
+        const auto storage = symbol->getQualifier().storage;
+        return (storage == glslang::EvqVaryingIn || storage == glslang::EvqVaryingOut) &&
+               references.ids.count(symbol->getId()) == 0;
+    }), objects.end());
 }
 
 void OpenGL::VKSPIRVManager::restore_glsl_symbol_names(std::string& inout_glsl_code) const
@@ -1358,7 +1381,7 @@ void OpenGL::VKSPIRVManager::patch_glsl_code(const ShaderData* in_shader_data_pt
         
         // Core shaders must not acquire unused compatibility varyings: their implicit
         // locations can collide with the application's explicitly located interfaces.
-        const bool defines_ftransform = std::regex_search(source, std::regex("\\bvec4\\s+ftransform\\s*\\(\\s*(?:void\\s*)?\\)\\s*\\{"));
+        const bool defines_ftransform = std::regex_search(source, OpenGL::ShaderSource::cached_regex("\\bvec4\\s+ftransform\\s*\\(\\s*(?:void\\s*)?\\)\\s*\\{"));
         const bool compatibility = std::regex_search(source, std::regex(
             "\\bgl_(ModelView\\w*|Projection\\w*|NormalMatrix|TextureMatrix\\w*|Light\\w*|Front\\w*|Back\\w*|Fog\\w*|Color|SecondaryColor|Vertex|MultiTexCoord[0-7]|TexCoord|ClipVertex)\\b")) ||
             (!defines_ftransform && OpenGL::ShaderSource::uses_identifier(source, "ftransform"));
@@ -1635,252 +1658,9 @@ void OpenGL::VKSPIRVManager::patch_glsl_code(const ShaderData* in_shader_data_pt
             }
         }
         
-        {
-        	/* vkgl_(custom) => _vkgl_(custom) */
-        	{
-            	source = regex_replace(source,
-            							std::regex("(([^\\w][_]*))vkgl_"),
-            							"$2_vkgl_");
-        	}
-        	
-        	
-        	/* (built-in) => vkgl_(built-in) */
-        	{
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ModelViewMatrix))"),
-            							"$2vkgl_$4"); // gl_ModelViewMatrix => vkgl_gl_ModelViewMatrix
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ProjectionMatrix))"),
-            							"$2vkgl_$4"); // gl_ProjectionMatrix => vkgl_gl_ProjectionMatrix
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ModelViewProjectionMatrix))"),
-            							"$2vkgl_$4"); // gl_ModelViewProjectionMatrix => vkgl_gl_ModelViewProjectionMatrix
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_NormalMatrix))"),
-            							"$2vkgl_$4"); // gl_NormalMatrix => vkgl_gl_NormalMatrix
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ModelViewMatrixInverse))"),
-            							"$2vkgl_$4"); // gl_ModelViewMatrixInverse => vkgl_gl_ModelViewMatrixInverse
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ProjectionMatrixInverse))"),
-            							"$2vkgl_$4"); // gl_ProjectionMatrixInverse => vkgl_gl_ProjectionMatrixInverse
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ModelViewProjectionMatrixInverse))"),
-            							"$2vkgl_$4"); // gl_ModelViewProjectionMatrixInverse => vkgl_gl_ModelViewProjectionMatrixInverse
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ModelViewMatrixTranspose))"),
-            							"$2vkgl_$4"); // gl_ModelViewMatrixTranspose => vkgl_gl_ModelViewMatrixTranspose
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ProjectionMatrixTranspose))"),
-            							"$2vkgl_$4"); // gl_ProjectionMatrixTranspose => vkgl_gl_ProjectionMatrixTranspose
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ModelViewProjectionMatrixTranspose))"),
-            							"$2vkgl_$4"); // gl_ModelViewProjectionMatrixTranspose => vkgl_gl_ModelViewProjectionMatrixTranspose
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ModelViewMatrixInverseTranspose))"),
-            							"$2vkgl_$4"); // gl_ModelViewMatrixInverseTranspose => vkgl_gl_ModelViewMatrixInverseTranspose
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ProjectionMatrixInverseTranspose))"),
-            							"$2vkgl_$4"); // gl_ProjectionMatrixInverseTranspose => vkgl_gl_ProjectionMatrixInverseTranspose
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ModelViewProjectionMatrixInverseTranspose))"),
-            							"$2vkgl_$4"); // gl_ModelViewProjectionMatrixInverseTranspose => vkgl_gl_ModelViewProjectionMatrixInverseTranspose
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_NormalScale))"),
-            							"$2vkgl_$4"); // gl_NormalScale => vkgl_gl_NormalScale
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_MaterialParameters))"),
-            							"$2vkgl_$4"); // gl_MaterialParameters => vkgl_gl_MaterialParameters
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_FrontMaterial))"),
-            							"$2vkgl_$4"); // gl_FrontMaterial => vkgl_gl_FrontMaterial
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_BackMaterial))"),
-            							"$2vkgl_$4"); // gl_BackMaterial => vkgl_gl_BackMaterial
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_LightModelParameters))"),
-            							"$2vkgl_$4"); // gl_LightModelParameters => vkgl_gl_LightModelParameters
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_LightModel))"),
-            							"$2vkgl_$4"); // gl_LightModel => vkgl_gl_LightModel
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_LightModelProducts))"),
-            							"$2vkgl_$4"); // gl_LightModelProducts => vkgl_gl_LightModelProducts
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_FrontLightModelProduct))"),
-            							"$2vkgl_$4"); // gl_FrontLightModelProduct => vkgl_gl_FrontLightModelProduct
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_BackLightModelProduct))"),
-            							"$2vkgl_$4"); // gl_BackLightModelProduct => vkgl_gl_BackLightModelProduct
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_FogParameters))"),
-            							"$2vkgl_$4"); // gl_FogParameters => vkgl_gl_FogParameters
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_Fog))"),
-            							"$2vkgl_$4"); // gl_Fog => vkgl_gl_Fog
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_TextureMatrix))"),
-            							"$2vkgl_$4"); // gl_TextureMatrix => vkgl_gl_TextureMatrix
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_TextureMatrixInverse))"),
-            							"$2vkgl_$4"); // gl_TextureMatrixInverse => vkgl_gl_TextureMatrixInverse
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_TextureMatrixTranspose))"),
-            							"$2vkgl_$4"); // gl_TextureMatrixTranspose => vkgl_gl_TextureMatrixTranspose
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_TextureMatrixInverseTranspose))"),
-            							"$2vkgl_$4"); // gl_TextureMatrixInverseTranspose => vkgl_gl_TextureMatrixInverseTranspose
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_LightSourceParameters))"),
-            							"$2vkgl_$4"); // gl_LightSourceParameters => vkgl_gl_LightSourceParameters
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_LightSource))"),
-            							"$2vkgl_$4"); // gl_LightSource => vkgl_gl_LightSource
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_LightProducts))"),
-            							"$2vkgl_$4"); // gl_LightProducts => vkgl_gl_LightProducts
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_FrontLightProduct))"),
-            							"$2vkgl_$4"); // gl_FrontLightProduct => vkgl_gl_FrontLightProduct
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_BackLightProduct))"),
-            							"$2vkgl_$4"); // gl_BackLightProduct => vkgl_gl_BackLightProduct
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_TextureEnvColor))"),
-            							"$2vkgl_$4"); // gl_TextureEnvColor => vkgl_gl_TextureEnvColor
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_EyePlaneS))"),
-            							"$2vkgl_$4"); // gl_EyePlaneS => vkgl_gl_EyePlaneS
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_EyePlaneT))"),
-            							"$2vkgl_$4"); // gl_EyePlaneT => vkgl_gl_EyePlaneT
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_EyePlaneR))"),
-            							"$2vkgl_$4"); // gl_EyePlaneR => vkgl_gl_EyePlaneR
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_EyePlaneQ))"),
-            							"$2vkgl_$4"); // gl_EyePlaneQ => vkgl_gl_EyePlaneQ
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ObjectPlaneS))"),
-            							"$2vkgl_$4"); // gl_ObjectPlaneS => vkgl_gl_ObjectPlaneS
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ObjectPlaneT))"),
-            							"$2vkgl_$4"); // gl_ObjectPlaneT => vkgl_gl_ObjectPlaneT
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ObjectPlaneR))"),
-            							"$2vkgl_$4"); // gl_ObjectPlaneR => vkgl_gl_ObjectPlaneR
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ObjectPlaneQ))"),
-            							"$2vkgl_$4"); // gl_ObjectPlaneQ => vkgl_gl_ObjectPlaneQ
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_Color))"),
-            							"$2vkgl_$4"); // gl_Color => vkgl_gl_Color
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_SecondaryColor))"),
-            							"$2vkgl_$4"); // gl_SecondaryColor => vkgl_gl_SecondaryColor
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_Normal))"),
-            							"$2vkgl_$4"); // gl_Normal => vkgl_gl_Normal
-            	source = regex_replace(source,
-                                std::regex("(([^\\w]))((gl_Vertex))\\b"),
-            							"$2vkgl_$4"); // gl_Vertex => vkgl_gl_Vertex
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_MultiTexCoord0))"),
-            							"$2vkgl_$4"); // gl_MultiTexCoord0 => vkgl_gl_MultiTexCoord0
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_MultiTexCoord1))"),
-            							"$2vkgl_$4"); // gl_MultiTexCoord1 => vkgl_gl_MultiTexCoord1
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_MultiTexCoord2))"),
-            							"$2vkgl_$4"); // gl_MultiTexCoord2 => vkgl_gl_MultiTexCoord2
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_MultiTexCoord3))"),
-            							"$2vkgl_$4"); // gl_MultiTexCoord3 => vkgl_gl_MultiTexCoord3
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_MultiTexCoord4))"),
-            							"$2vkgl_$4"); // gl_MultiTexCoord4 => vkgl_gl_MultiTexCoord4
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_MultiTexCoord5))"),
-            							"$2vkgl_$4"); // gl_MultiTexCoord5 => vkgl_gl_MultiTexCoord5
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_MultiTexCoord6))"),
-            							"$2vkgl_$4"); // gl_MultiTexCoord6 => vkgl_gl_MultiTexCoord6
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_MultiTexCoord7))"),
-            							"$2vkgl_$4"); // gl_MultiTexCoord7 => vkgl_gl_MultiTexCoord7
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_FogCoord))"),
-            							"$2vkgl_$4"); // gl_FogCoord => vkgl_gl_FogCoord
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_ClipVertex))"),
-            							"$2vkgl_$4"); // gl_ClipVertex => vkgl_gl_ClipVertex
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_FrontColor))"),
-            							"$2vkgl_$4"); // gl_FrontColor => vkgl_gl_FrontColor
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_BackColor))"),
-            							"$2vkgl_$4"); // gl_BackColor => vkgl_gl_BackColor
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_FrontSecondaryColor))"),
-            							"$2vkgl_$4"); // gl_FrontSecondaryColor => vkgl_gl_FrontSecondaryColor
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_BackSecondaryColor))"),
-            							"$2vkgl_$4"); // gl_BackSecondaryColor => vkgl_gl_BackSecondaryColor
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_TexCoord))"),
-            							"$2vkgl_$4"); // gl_TexCoord => vkgl_gl_TexCoord
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_FogFragCoord))"),
-            							"$2vkgl_$4"); // gl_FogFragCoord => vkgl_gl_FogFragCoord
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_FragColor))"),
-            							"$2vkgl_$4"); // gl_FragColor => vkgl_gl_FragColor
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((gl_FragData))"),
-            							"$2vkgl_$4"); // gl_FragData => vkgl_gl_FragData
-            	
-            	
-            	
-            	
-            	
-            	source = regex_replace(source,
-            							std::regex("(([^\\w]))((ftransform[\\s]*\\())"),
-            							"$2vkgl_$4"); // ftransform() => vkgl_ftransform()
-        	}
-        	
-        	
-        	
-        	
-        	
-        	
-        	source = regex_replace(source,
-        							std::regex("(([^\\w]))(texture)[\\d]D([\\w]*[\\s]*\\()"),
-        							"$2$3$4"); // texture2D() => texture()
-        	source = regex_replace(source,
-        							std::regex("(([^\\w]))(shadow)[\\d]D([\\w]*[\\s]*\\()"),
-        							"$2texture$4"); // shadow2D() => texture()
-        	
-    	}
-    	
-    	{
-            if (type == OpenGL::ShaderType::Vertex)
-            {
-                source = regex_replace(source,
-            							std::regex("(([^\\w]))attribute(([^\\w]))"),
-            							"$2in$4"); // attribute => in
-                source = regex_replace(source,
-            							std::regex("(([^\\w]))varying(([^\\w]))"),
-            							"$2out$4"); // varying => out
-            }
-            
-            if (type == OpenGL::ShaderType::Fragment)
-            {
-                source = regex_replace(source,
-            							std::regex("(([^\\w]))varying(([^\\w]))"),
-            							"$2in$4"); // varying => in
-            }
-        }
-        
+        OpenGL::ShaderSource::rewrite_compatibility_identifiers(source,
+            type == OpenGL::ShaderType::Vertex, type == OpenGL::ShaderType::Fragment);
+
         vkgl_printf(">>>>SHADER SOURCE CODE>>>>\n%s\n>>>>>>>>", source.c_str() );
     }
 }
@@ -1975,6 +1755,7 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
             		auto& type 						= current_active_uniform.type;
             		
                 if (type == VariableType::Sampler2D || type == VariableType::Sampler2DShadow ||
+                        type == VariableType::Sampler3D || type == VariableType::Isampler3D || type == VariableType::Usampler3D ||
                         type == VariableType::Isampler2D || type == VariableType::Usampler2D ||
                         type == VariableType::SamplerCube || type == VariableType::SamplerCubeShadow ||
                         type == VariableType::IsamplerCube || type == VariableType::UsamplerCube ||
@@ -1990,6 +1771,8 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
             					i++)
             			{
             				uniform_resource.samplers.push_back(OpenGL::UniformResource::SamplerInfo() );
+                        if (type == VariableType::Sampler3D || type == VariableType::Isampler3D || type == VariableType::Usampler3D)
+                            uniform_resource.samplers.back().target = TextureTarget::_3D;
                         if (type == VariableType::SamplerCube || type == VariableType::SamplerCubeShadow ||
                             type == VariableType::IsamplerCube || type == VariableType::UsamplerCube)
                             uniform_resource.samplers.back().target = TextureTarget::Cube_Map;
@@ -2015,6 +1798,7 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
             		auto& type 						= current_active_uniform_block.active_uniforms.at(0).type;
             		
                 if (type == VariableType::Sampler2D || type == VariableType::Sampler2DShadow ||
+                        type == VariableType::Sampler3D || type == VariableType::Isampler3D || type == VariableType::Usampler3D ||
                         type == VariableType::Isampler2D || type == VariableType::Usampler2D ||
                         type == VariableType::SamplerCube || type == VariableType::SamplerCubeShadow ||
                         type == VariableType::IsamplerCube || type == VariableType::UsamplerCube ||

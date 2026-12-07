@@ -967,6 +967,7 @@ namespace OpenGL
         std::vector<OpenGL::GLTextureReferenceUniquePtr> sampled_textures;
         std::vector<std::shared_ptr<const TextureState>> sampled_samplers;
         std::vector<std::shared_ptr<UniformBufferSnapshot>> uniform_snapshots;
+        std::shared_ptr<UniformBufferSnapshot> vertex_constants;
         std::vector<GLBufferReferenceUniquePtr> uniform_buffer_references;
         std::vector<GLBufferReferenceUniquePtr> texel_buffer_references;
         std::vector<InternalFormat> texel_buffer_formats;

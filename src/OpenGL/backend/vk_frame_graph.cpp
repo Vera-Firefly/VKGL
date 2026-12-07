@@ -80,9 +80,10 @@ namespace {
             } else if (input.type == NodeIOType::Image) {
                 const auto& props = input.image_props;
                 const auto image = input.image_reference_ptr->get_payload().image_ptr;
-                if (props.image_layout != Anvil::ImageLayout::COLOR_ATTACHMENT_OPTIMAL &&
+                if (props.access == Anvil::AccessFlagBits::SHADER_READ_BIT ||
+                    (props.image_layout != Anvil::ImageLayout::COLOR_ATTACHMENT_OPTIMAL &&
                     props.image_layout != Anvil::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
-                    props.image_layout != Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                    props.image_layout != Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)) {
                     if (props.access != Anvil::AccessFlagBits::SHADER_READ_BIT) result.eligible = false;
                     result.sampled_images.push_back(image);
                     continue;
@@ -228,6 +229,7 @@ OpenGL::VKFrameGraph::~VKFrameGraph()
 void OpenGL::VKFrameGraph::add_node(OpenGL::VKFrameGraphNodeUniquePtr in_node_ptr)
 {
     FUN_ENTRY(DEBUG_DEPTH);
+    if (!in_node_ptr) return;
     
     std::lock_guard<std::mutex> lock(m_general_mutex);
 
@@ -2092,6 +2094,8 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
     }
 
     retire_time = Clock::now();
+    for (auto it = m_buffer_data.begin(); it != m_buffer_data.end();)
+        if (it->second.owner.expired()) it = m_buffer_data.erase(it); else ++it;
     /* Cache node data, so that apps can continue rendering subsequent frames while we do the GL->VK conversion */
     {
         std::lock_guard<std::mutex> node_lock(m_general_mutex);
@@ -2176,6 +2180,7 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
         goto end;
     }
     record_time = Clock::now();
+    m_backend_ptr->get_gfx_pipeline_manager_ptr()->checkpoint_cache();
     /* 7. Schedule command buffer submissions. */
     {
         auto fence_create_info_ptr = Anvil::FenceCreateInfo::create(device_ptr,
@@ -2263,7 +2268,7 @@ void OpenGL::VKFrameGraph::retire_present(VKGL::Fence* target)
         auto& submission = m_active_submissions.front();
         wait_for_graph_fence(m_backend_ptr->get_device_ptr()->get_device_vk(), submission.fence_ptr->get_fence_ptr());
         auto signal = submission.fence2_ptr;
-        m_active_submissions.erase(m_active_submissions.begin());
+        m_active_submissions.pop_front();
         if (signal) signal->signal();
     }
 }
@@ -2367,8 +2372,8 @@ bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNod
         const OpenGL::ContextState* state = nullptr;
         const OpenGL::GLContextStateBindingReferences* bindings = nullptr;
         node->get_gl_context_state(&state, &bindings);
-        if (state->vertex_constants && !state->vertex_constants->buffer && seen.insert(state->vertex_constants.get()).second) {
-            auto snapshot = state->vertex_constants;
+        if (bindings->vertex_constants && !bindings->vertex_constants->buffer && seen.insert(bindings->vertex_constants.get()).second) {
+            auto snapshot = bindings->vertex_constants;
             const size_t offset = (uniform_bytes.size() + alignment - 1) / alignment * alignment;
             snapshot->offset = offset;
             uniform_bytes.resize(offset + snapshot->bytes.size());
@@ -2809,13 +2814,6 @@ bool OpenGL::VKFrameGraph::inject_swapchain_acquire_nodes(std::vector<VKFrameGra
     return result;
 }
 
-void OpenGL::VKFrameGraph::on_buffer_deleted(Anvil::Buffer* in_buffer_ptr)
-{
-    FUN_ENTRY(DEBUG_DEPTH);
-    
-    vkgl_not_implemented();
-}
-
 void OpenGL::VKFrameGraph::on_image_deleted(Anvil::Image* in_image_ptr)
 {
     std::lock_guard<std::mutex> lock(m_general_mutex);
@@ -2865,12 +2863,11 @@ void OpenGL::VKFrameGraph::process_buffer_node_input(std::vector<Anvil::BufferBa
     
     auto buffer_ptr = in_input_ptr->buffer_reference_ptr->get_payload().buffer_ptr;
 
-    if (m_buffer_data.find(buffer_ptr) == m_buffer_data.end() )
-    {
-        m_buffer_data[buffer_ptr] = BufferInfo();
+    auto& current_buffer_props = m_buffer_data[buffer_ptr];
+    if (current_buffer_props.owner.expired()) {
+        current_buffer_props = BufferInfo();
+        current_buffer_props.owner = in_input_ptr->buffer_reference_ptr->get_payload().buffer_owner;
     }
-
-    auto& current_buffer_props = m_buffer_data.at(buffer_ptr);
 
     const auto read_access = Anvil::AccessFlagBits::INDEX_READ_BIT |
         Anvil::AccessFlagBits::VERTEX_ATTRIBUTE_READ_BIT | Anvil::AccessFlagBits::UNIFORM_READ_BIT |
@@ -3335,8 +3332,8 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
             (current_group_node_ptr->group_node_pre_barriers.buffer_barriers.size() >  0                                   ||
              current_group_node_ptr->group_node_pre_barriers.image_barriers.size () >  0) )
         {
-            cmd_buffer_ptr->record_pipeline_barrier(current_group_node_ptr->group_node_pre_barriers.src_pipeline_stages,
-                                                    current_group_node_ptr->group_node_pre_barriers.dst_pipeline_stages,
+            cmd_buffer_ptr->record_pipeline_barrier(current_group_node_ptr->group_node_pre_barriers.src_pipeline_stages != Anvil::PipelineStageFlagBits::NONE ? current_group_node_ptr->group_node_pre_barriers.src_pipeline_stages : Anvil::PipelineStageFlagBits::ALL_COMMANDS_BIT,
+                                                    current_group_node_ptr->group_node_pre_barriers.dst_pipeline_stages != Anvil::PipelineStageFlagBits::NONE ? current_group_node_ptr->group_node_pre_barriers.dst_pipeline_stages : Anvil::PipelineStageFlagBits::ALL_COMMANDS_BIT,
                                                     Anvil::DependencyFlagBits::NONE,
                                                     0,       /* in_memory_barrier_count        - TODO */
                                                     nullptr, /* in_memory_barriers_ptr         - TODO */
@@ -3382,8 +3379,8 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
                 if (current_node_pre_barriers.buffer_barriers.size() > 0 ||
                     current_node_pre_barriers.image_barriers.size () > 0)
                 {
-                    cmd_buffer_ptr->record_pipeline_barrier(current_node_pre_barriers.src_pipeline_stages,
-                                                            current_node_pre_barriers.dst_pipeline_stages,
+                    cmd_buffer_ptr->record_pipeline_barrier(current_node_pre_barriers.src_pipeline_stages != Anvil::PipelineStageFlagBits::NONE ? current_node_pre_barriers.src_pipeline_stages : Anvil::PipelineStageFlagBits::ALL_COMMANDS_BIT,
+                                                            current_node_pre_barriers.dst_pipeline_stages != Anvil::PipelineStageFlagBits::NONE ? current_node_pre_barriers.dst_pipeline_stages : Anvil::PipelineStageFlagBits::ALL_COMMANDS_BIT,
                                                             Anvil::DependencyFlagBits::NONE,
                                                             0,       /* in_memory_barrier_count        - TODO */
                                                             nullptr, /* in_memory_barriers_ptr         - TODO */
@@ -3436,8 +3433,8 @@ bool OpenGL::VKFrameGraph::record_command_buffers(const std::vector<GroupNodeUni
             (current_group_node_ptr->group_node_post_barriers.buffer_barriers.size() >  0                                   ||
              current_group_node_ptr->group_node_post_barriers.image_barriers.size () >  0) )
         {
-            cmd_buffer_ptr->record_pipeline_barrier(current_group_node_ptr->group_node_post_barriers.src_pipeline_stages,
-                                                    current_group_node_ptr->group_node_post_barriers.dst_pipeline_stages,
+            cmd_buffer_ptr->record_pipeline_barrier(current_group_node_ptr->group_node_post_barriers.src_pipeline_stages != Anvil::PipelineStageFlagBits::NONE ? current_group_node_ptr->group_node_post_barriers.src_pipeline_stages : Anvil::PipelineStageFlagBits::ALL_COMMANDS_BIT,
+                                                    current_group_node_ptr->group_node_post_barriers.dst_pipeline_stages != Anvil::PipelineStageFlagBits::NONE ? current_group_node_ptr->group_node_post_barriers.dst_pipeline_stages : Anvil::PipelineStageFlagBits::ALL_COMMANDS_BIT,
                                                     Anvil::DependencyFlagBits::NONE,
                                                     0,       /* in_memory_barrier_count        - TODO */
                                                     nullptr, /* in_memory_barriers_ptr         - TODO */

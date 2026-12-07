@@ -31,6 +31,7 @@
 #include "OpenGL/types.h"
 #include "OpenGL/utils_enum.h"
 #include "OpenGL/draw_geometry.h"
+#include "OpenGL/converters.h"
 
 OpenGL::VKNodes::Draw::Draw(const DrawType&                                  in_type,
                             const IContextObjectManagers*                    in_frontend_ptr,
@@ -100,15 +101,43 @@ OpenGL::VKFrameGraphNodeUniquePtr OpenGL::VKNodes::Draw::create(const DrawType& 
         new_node_ptr->m_args.index_data_type     = in_opt_index_data_type;
         new_node_ptr->m_args.mode                = in_mode;
         new_node_ptr->m_ranges                   = std::move(ranges);
-        new_node_ptr->init_info();
+        if (!new_node_ptr->init_info()) return nullptr;
     }
 
     return result_ptr;
 }
 
-void OpenGL::VKNodes::Draw::init_info()
+bool OpenGL::VKNodes::Draw::init_info()
 {
     FUN_ENTRY(DEBUG_DEPTH);
+    auto& constants = m_frontend_context_state_binding_references_ptr->vertex_constants;
+    constants = m_frontend_context_state_ptr->vertex_constants;
+    const auto& program = m_frontend_context_state_binding_references_ptr->program_payload;
+    const OpenGL::PostLinkData* link = nullptr;
+    m_frontend_ptr->get_program_manager_ptr()->get_program_post_link_data_ptr(program.id, &program.time_marker, &link);
+    const OpenGL::VertexArrayObjectState* frontend_vao_state_ptr = nullptr;
+    const auto& vao_payload = m_frontend_context_state_binding_references_ptr->vao_payload;
+    m_frontend_ptr->get_vao_manager_ptr()->get_vao_state_ptr(vao_payload.id, &vao_payload.time_marker, &frontend_vao_state_ptr);
+    vkgl_assert(frontend_vao_state_ptr != nullptr);
+    bool copied = false;
+    if (link && constants) for (const auto& attribute : link->active_attributes) {
+        const auto location = attribute.location;
+        if (location < 0 || size_t(location) >= frontend_vao_state_ptr->vertex_attribute_arrays.size() || frontend_vao_state_ptr->vertex_attribute_arrays[location].enabled) continue;
+        const auto type = attribute.type;
+        const bool signed_input = type == VariableType::Int || type == VariableType::Ivec2 || type == VariableType::Ivec3 || type == VariableType::Ivec4;
+        const bool unsigned_input = type == VariableType::Uint || type == VariableType::Uvec2 || type == VariableType::Uvec3 || type == VariableType::Uvec4;
+        const auto target = signed_input ? GetSetArgumentType::Int : unsigned_input ? GetSetArgumentType::Unsigned_Int : GetSetArgumentType::Float;
+        const auto source = m_frontend_context_state_ptr->vertex_constant_types.at(location);
+        if (target == source) continue;
+        if (!copied) {
+            auto converted = std::make_shared<UniformBufferSnapshot>();
+            converted->bytes = constants->bytes;
+            constants = std::move(converted);
+            copied = true;
+        }
+        OpenGL::Converters::convert(source, m_frontend_context_state_ptr->vertex_constants->bytes.data() + location * 16,
+            4, target, constants->bytes.data() + location * 16);
+    }
     
     /* NOTE: This function is called from app's rendering thread. */
     auto                                  backend_image_manager_ptr       = m_backend_ptr->get_image_manager_ptr              ();
@@ -118,15 +147,9 @@ void OpenGL::VKNodes::Draw::init_info()
     //auto                                  frontend_texture_manager_ptr      = m_frontend_ptr->get_texture_manager_ptr             ();
     //auto                                  frontend_buffer_manager_ptr      = m_frontend_ptr->get_buffer_manager_ptr             ();
     auto                                  frontend_fb_manager_ptr          = m_frontend_ptr->get_framebuffer_manager_ptr        ();
-    auto                                  frontend_vao_manager_ptr         = m_frontend_ptr->get_vao_manager_ptr                ();
-    const OpenGL::VertexArrayObjectState* frontend_vao_state_ptr           = nullptr;
 
     vkgl_assert(m_frontend_context_state_ptr != nullptr);
 
-    frontend_vao_manager_ptr->get_vao_state_ptr(m_frontend_context_state_binding_references_ptr->vao_payload.id,
-                                               &m_frontend_context_state_binding_references_ptr->vao_payload.time_marker,
-                                               &frontend_vao_state_ptr);
-    vkgl_assert(frontend_vao_state_ptr != nullptr);
 
     /* Initialize the info structure:
      *
@@ -380,10 +403,11 @@ void OpenGL::VKNodes::Draw::init_info()
                     uint32_t n_attachment				= (static_cast<uint32_t>(current_draw_buffer) - static_cast<uint32_t>(OpenGL::DrawBuffer::Color_Attachment0) );
                     if (n_attachment >= fb_state_ptr->color_attachments.size() )
                     {
-                    	n_attachment = 0;
+                        continue;
                     }
                     
                     auto gl_attachment_type				= fb_state_ptr->color_attachments.at(n_attachment).type;
+                    if (gl_attachment_type == OpenGL::FramebufferAttachmentObjectType::None) continue;
                     vkgl_assert(gl_attachment_type != OpenGL::FramebufferAttachmentObjectType::Framebuffer_Default);
                     if (gl_attachment_type != OpenGL::FramebufferAttachmentObjectType::Framebuffer_Default)
                     {
@@ -409,7 +433,10 @@ void OpenGL::VKNodes::Draw::init_info()
                             auto vk_image_reference_ptr 		= backend_image_manager_ptr->acquire_object(gl_object_id,
                                                                                                                       gl_object_creation_time,
                                                                                                                       gl_object_snapshot_time);
-                            vkgl_assert(vk_image_reference_ptr != nullptr);
+                            if (!vk_image_reference_ptr) {
+                                m_frontend_ptr->get_state_manager_ptr()->set_error(OpenGL::ErrorCode::Out_Of_Memory);
+                                return false;
+                            }
                     
                             /* Prepare subresource range struct. */
                             {
@@ -527,7 +554,10 @@ void OpenGL::VKNodes::Draw::init_info()
                         auto vk_image_reference_ptr 		= m_backend_ptr->get_image_manager_ptr()->acquire_object(gl_object_id,
                                                                                                                           gl_object_creation_time,
                                                                                                                           gl_object_snapshot_time);
-                        vkgl_assert(vk_image_reference_ptr != nullptr);
+                        if (!vk_image_reference_ptr) {
+                                m_frontend_ptr->get_state_manager_ptr()->set_error(OpenGL::ErrorCode::Out_Of_Memory);
+                                return false;
+                            }
                     
                         /* Prepare subresource range struct. */
                         {
@@ -591,7 +621,10 @@ void OpenGL::VKNodes::Draw::init_info()
                         auto vk_image_reference_ptr 		= m_backend_ptr->get_image_manager_ptr()->acquire_object(gl_object_id,
                                                                                                                           gl_object_creation_time,
                                                                                                                           gl_object_snapshot_time);
-                        vkgl_assert(vk_image_reference_ptr != nullptr);
+                        if (!vk_image_reference_ptr) {
+                                m_frontend_ptr->get_state_manager_ptr()->set_error(OpenGL::ErrorCode::Out_Of_Memory);
+                                return false;
+                            }
                     
                         /* Prepare subresource range struct. */
                         {
@@ -627,6 +660,7 @@ void OpenGL::VKNodes::Draw::init_info()
             }
         }
     }
+    return true;
 }
 
 void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callback_ptr)
@@ -758,8 +792,17 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
                             sampled_range.layer_count = image_view_ptr->get_create_info_ptr()->get_n_layers();
                             sampled_range.base_mip_level = image_view_ptr->get_create_info_ptr()->get_base_mipmap_level();
                             sampled_range.level_count = image_view_ptr->get_create_info_ptr()->get_n_mipmaps();
+                            auto sampled_layout = Anvil::ImageLayout::GENERAL;
+                            for (const auto& input : m_info_ptr->inputs) {
+                                if (input.type == NodeIOType::Image &&
+                                    input.image_reference_ptr->get_payload().image_ptr == vk_image_reference_ptr->get_payload().image_ptr &&
+                                    input.image_props.image_layout == Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                                    sampled_layout = Anvil::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                                    break;
+                                }
+                            }
                             m_info_ptr->inputs.emplace_back(vk_image_reference_ptr.get(), sampled_range,
-                                sampled_range.aspect_mask, Anvil::ImageLayout::GENERAL,
+                                sampled_range.aspect_mask, sampled_layout,
                                 Anvil::PipelineStageFlagBits::VERTEX_SHADER_BIT | Anvil::PipelineStageFlagBits::FRAGMENT_SHADER_BIT,
                                 Anvil::AccessFlagBits::SHADER_READ_BIT, UINT32_MAX);
                             m_backend_image_reference_ptrs.push_back(std::move(vk_image_reference_ptr));
@@ -768,13 +811,11 @@ void OpenGL::VKNodes::Draw::do_cpu_prepass(IVKFrameGraphNodeCallback* in_callbac
             		    	vkgl_assert(sampler_ptr 	!= nullptr);
             		    	
                         if (current_uniform_resource.samplers.size() == 1) {
-                            const Anvil::DescriptorSet::CombinedImageSamplerBindingElement item(Anvil::ImageLayout::GENERAL, image_view_ptr, sampler_ptr);
+                            const Anvil::DescriptorSet::CombinedImageSamplerBindingElement item(sampled_layout, image_view_ptr, sampler_ptr);
                             if (!descriptor_set_group_ptr->set_binding_item(0, n_binding, item)) return;
                             continue;
                         }
-            		    	sampler_binding_items.push_back(Anvil::DescriptorSet::CombinedImageSamplerBindingElement(Anvil::ImageLayout::GENERAL/* | Anvil::ImageLayout::SHADER_READ_ONLY_OPTIMAL*/,
-            		    																									image_view_ptr,
-            		    																									sampler_ptr) );
+                        sampler_binding_items.emplace_back(sampled_layout, image_view_ptr, sampler_ptr);
         		    	}
         		    	
                         if (current_uniform_resource.samplers.size() == 1 ||
@@ -1115,7 +1156,7 @@ void OpenGL::VKNodes::Draw::record_commands(Anvil::CommandBufferBase*  in_cmd_bu
             const auto&                        vaa_props                        = vao_state_ptr->vertex_attribute_arrays.at(current_active_attribute_location);
 
             if (!vaa_props.enabled) {
-                const auto& constants = m_frontend_context_state_ptr->vertex_constants;
+                const auto& constants = m_frontend_context_state_binding_references_ptr->vertex_constants;
                 if (!constants || !constants->buffer) continue;
                 buffer_ptrs[current_active_attribute_location] = constants->buffer.get();
                 buffer_offsets[current_active_attribute_location] = constants->offset + current_active_attribute_location * 16;

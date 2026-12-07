@@ -4,6 +4,7 @@
  */
 #ifndef VKGL_VK_BACKEND_H
 #define VKGL_VK_BACKEND_H
+#include "OpenGL/buffer_shadow.h"
 
 #include "Anvil/include/misc/types.h"
 #include "Common/fence.h"
@@ -459,6 +460,9 @@ namespace OpenGL
         void upload_texture_2d(GLuint id, GLint level, GLint x, GLint y, GLsizei width,
                                GLsizei height, PixelFormat format, PixelType type, const void* pixels,
                                bool allocate_only, uint32_t layer = 0);
+        void upload_texture_3d(GLuint id, GLint level, GLint x, GLint y, GLint z, GLsizei width,
+                               GLsizei height, GLsizei depth, PixelFormat format, PixelType type,
+                               const void* pixels, bool allocate_only);
         
         bool update_texture_reference_for_uniform_resources(const OpenGL::SPIRVBlobID& in_spirv_id, const OpenGL::ContextState* state, OpenGL::GLContextStateBindingReferences* bindings);
 
@@ -475,6 +479,7 @@ namespace OpenGL
             GLbitfield flags;
         };
         std::unordered_map<GLuint, MappedBuffer> m_mapped_buffers;
+        BufferShadow m_buffer_shadow;
 
         VKBufferManagerUniquePtr                                      m_buffer_manager_ptr;
         std::unordered_map<OpenGL::BackendCapability, CapabilityData> m_capabilities;

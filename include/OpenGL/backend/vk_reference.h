@@ -18,15 +18,18 @@ namespace OpenGL
     {
         OpenGL::TimeMarker  backend_buffer_creation_time_marker;
         Anvil::Buffer*      buffer_ptr;
+        std::weak_ptr<Anvil::Buffer> buffer_owner;
         OpenGL::TimeMarker  frontend_object_creation_time_marker;
         GLuint              id;
 
         VKBufferPayload(const GLuint&             in_id,
                               const OpenGL::TimeMarker& in_frontend_object_creation_time_marker,
                               Anvil::Buffer*            in_buffer_ptr,
-                              const OpenGL::TimeMarker& in_backend_buffer_creation_time_marker)
+                              const OpenGL::TimeMarker& in_backend_buffer_creation_time_marker,
+                              const std::shared_ptr<Anvil::Buffer>& owner)
            :backend_buffer_creation_time_marker   (in_backend_buffer_creation_time_marker),
             buffer_ptr                            (in_buffer_ptr),
+            buffer_owner                          (owner),
             frontend_object_creation_time_marker  (in_frontend_object_creation_time_marker),
             id                                    (in_id)
         {

@@ -10,6 +10,33 @@ namespace OpenGL { namespace VertexInputConversion {
 // Signedness for integer vertex formats feeding floating point shader inputs.
 using Locations = std::map<uint32_t, bool>;
 
+inline Locations integer_inputs(const std::vector<uint32_t>& source) {
+    if (source.size() < 5) return {};
+    std::map<uint32_t, uint32_t> elements, pointers, locations;
+    std::map<uint32_t, bool> integers;
+    std::vector<std::pair<uint32_t, uint32_t>> inputs;
+    for (size_t at = 5; at < source.size();) {
+        const auto length = source[at] >> 16, op = source[at] & 65535;
+        if (!length || length > source.size() - at) return {};
+        if (op == 21 && length == 4) integers[source[at + 1]] = source[at + 3] != 0;
+        if (op == 23 && length == 4) elements[source[at + 1]] = source[at + 2];
+        if (op == 32 && length == 4 && source[at + 2] == 1) pointers[source[at + 1]] = source[at + 3];
+        if (op == 71 && length == 4 && source[at + 2] == 30) locations[source[at + 1]] = source[at + 3];
+        if (op == 59 && length >= 4 && source[at + 3] == 1) inputs.emplace_back(source[at + 2], source[at + 1]);
+        at += length;
+    }
+    Locations result;
+    for (const auto& input : inputs) {
+        const auto location = locations.find(input.first), pointer = pointers.find(input.second);
+        if (location == locations.end() || pointer == pointers.end()) continue;
+        auto type = pointer->second;
+        if (elements.count(type)) type = elements.at(type);
+        const auto integer = integers.find(type);
+        if (integer != integers.end()) result[location->second] = integer->second;
+    }
+    return result;
+}
+
 inline std::vector<uint32_t> rewrite(const std::vector<uint32_t>& source, const Locations& locations) {
     if (source.size() < 5 || locations.empty()) return source;
     struct Type { uint32_t opcode = 0, element = 0, count = 0; };

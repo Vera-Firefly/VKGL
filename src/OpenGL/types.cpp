@@ -268,7 +268,7 @@ OpenGL::ContextState::ContextState(IContextObjectManagers* in_frontend_object_ma
                                    const IGLLimits*        in_limits_ptr,
                                    const int32_t*          in_viewport_ivec4_ptr,
                                    const int32_t*          in_scissor_box_ivec4_ptr)
-    :texture_image_units     (in_limits_ptr->get_max_texture_image_units() ),
+    :texture_image_units     (in_limits_ptr->get_max_combined_texture_image_units() ),
      user_clip_planes_enabled(in_limits_ptr->get_max_clip_distances     (), false)
 {
     vertex_constant_types.resize(in_limits_ptr->get_max_vertex_attribs(), GetSetArgumentType::Float);

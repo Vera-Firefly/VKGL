@@ -32,7 +32,9 @@ namespace OpenGL { namespace VKNodes {
                         copy.image_offset.x < int64_t(other.image_offset.x) + other.image_extent.width &&
                         other.image_offset.x < int64_t(copy.image_offset.x) + copy.image_extent.width &&
                         copy.image_offset.y < int64_t(other.image_offset.y) + other.image_extent.height &&
-                        other.image_offset.y < int64_t(copy.image_offset.y) + copy.image_extent.height)
+                        other.image_offset.y < int64_t(copy.image_offset.y) + copy.image_extent.height &&
+                        copy.image_offset.z < int64_t(other.image_offset.z) + other.image_extent.depth &&
+                        other.image_offset.z < int64_t(copy.image_offset.z) + copy.image_extent.depth)
                         return false;
             const size_t offset = (m_upload->bytes.size() + 11) / 12 * 12;
             m_upload->bytes.resize(offset + next.m_upload->bytes.size());
@@ -86,8 +88,8 @@ namespace OpenGL { namespace VKNodes {
             copy.image_subresource.mip_level = upload.level;
             copy.image_subresource.layer_count = 1;
             copy.image_subresource.base_array_layer = upload.layer;
-            copy.image_offset = {upload.x, upload.y, 0};
-            copy.image_extent = {upload.width, upload.height, 1};
+            copy.image_offset = {upload.x, upload.y, upload.z};
+            copy.image_extent = {upload.width, upload.height, upload.depth};
             return copy;
         }
         const Anvil::BaseDevice* m_device;

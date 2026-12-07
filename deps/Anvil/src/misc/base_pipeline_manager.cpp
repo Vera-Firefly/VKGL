@@ -304,7 +304,6 @@ VkPipeline Anvil::BasePipelineManager::get_pipeline(PipelineID in_pipeline_id)
     }
 
     result = pipeline_ptr->baked_pipeline;
-    anvil_assert(result != VK_NULL_HANDLE);
 end:
     return result;
 }

@@ -29,6 +29,8 @@ namespace OpenGL
 
         ~VKGFXPipelineManager();
 
+        void checkpoint_cache(bool force = false);
+
     private:
         /* Private type definition */
 
@@ -178,6 +180,9 @@ namespace OpenGL
 
         std::unordered_map<std::string, std::unordered_map<OpenGL::RenderPassHash, std::unordered_map<uint32_t /* subpass id */, std::array<GFXPipelinePropsUniquePtr, VK_PRIMITIVE_TOPOLOGY_END_RANGE + 1> > > > m_gfx_pipeline_props_map;
         mutable VKGL::SharedMutex                                                                                                                                                                                 m_rw_mutex;
+        std::string m_pipeline_cache_key;
+        bool m_pipeline_cache_dirty = false;
+        std::chrono::steady_clock::time_point m_last_cache_store = std::chrono::steady_clock::now();
     };
 }
 #endif /* VKGL_VK_GFX_PIPELINE_MANAGER_H */

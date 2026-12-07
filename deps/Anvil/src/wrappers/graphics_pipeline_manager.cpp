@@ -21,6 +21,7 @@
 //
 
 #include <algorithm>
+#include <cstdio>
 #include "misc/base_pipeline_create_info.h"
 #include "misc/base_pipeline_manager.h"
 #include "misc/debug.h"
@@ -430,13 +431,6 @@ bool Anvil::GraphicsPipelineManager::bake()
     }
     m_pipeline_cache_ptr->unlock();
 
-    if (!is_vk_call_successful(result_vk) )
-    {
-        anvil_assert_vk_call_succeeded(result_vk);
-
-        goto end;
-    }
-
     /* Distribute the result pipeline objects to pipeline configuration descriptors */
     for (auto pipeline_iterator  = m_outstanding_pipelines.begin();
               pipeline_iterator != m_outstanding_pipelines.end();
@@ -447,6 +441,8 @@ bool Anvil::GraphicsPipelineManager::bake()
         anvil_assert(m_baked_pipelines.find(current_pipeline_id) == m_baked_pipelines.end() );
 
         pipeline_iterator->second->baked_pipeline = result_graphics_pipelines[n_consumed_graphics_pipelines++];
+        if (pipeline_iterator->second->baked_pipeline == VK_NULL_HANDLE)
+            std::fprintf(stderr, "[VKGL pipeline] creation failed id=%u result=%d\n", current_pipeline_id, result_vk);
         m_baked_pipelines[current_pipeline_id]    = std::move(pipeline_iterator->second);
     }
 
@@ -455,7 +451,7 @@ bool Anvil::GraphicsPipelineManager::bake()
     m_outstanding_pipelines.clear();
 
     /* All done */
-    result = true;
+    result = is_vk_call_successful(result_vk);
 end:
     return result;
 }

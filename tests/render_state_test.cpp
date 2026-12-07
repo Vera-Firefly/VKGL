@@ -4,6 +4,7 @@
 #include "OpenGL/submission_batch.h"
 #include "OpenGL/draw_pass_batch.h"
 #include "OpenGL/vertex_input_conversion.h"
+#include "OpenGL/buffer_shadow.h"
 #include <cassert>
 #include <cstdio>
 #include <limits>
@@ -18,6 +19,37 @@ static float read_float(const std::vector<uint8_t>& bytes, size_t offset)
 
 int main(int argc, char** argv)
 {
+    {
+        std::string source = "gl_Vertex gl_VertexID gl_Normal gl_NormalExtra vkgl_custom _vkgl_custom\n"
+            "attribute vec4 position; varying vec2 uv; gl_FragData[1] = texture2DLod(tex, uv, 0);\n"
+            "shadow2DProj(tex, uv); ftransform (); // gl_Vertex texture2D(x)\n"
+            "/* gl_FragData */\n#line 1 \"gl_Vertex\"\n";
+        OpenGL::ShaderSource::rewrite_compatibility_identifiers(source, true, false);
+        assert(source == "vkgl_gl_Vertex gl_VertexID vkgl_gl_Normal gl_NormalExtra _vkgl_custom _vkgl_custom\n"
+            "in vec4 position; out vec2 uv; vkgl_gl_FragData[1] = textureLod(tex, uv, 0);\n"
+            "textureProj(tex, uv); vkgl_ftransform (); // gl_Vertex texture2D(x)\n"
+            "/* gl_FragData */\n#line 1 \"gl_Vertex\"\n");
+        source = "varying vec4 color; attribute vec4 attr; texture2DValue = 1; texture3D(tex,p);";
+        OpenGL::ShaderSource::rewrite_compatibility_identifiers(source, false, true);
+        assert(source == "in vec4 color; attribute vec4 attr; texture2DValue = 1; texture(tex,p);");
+    }
+    {
+        OpenGL::BufferShadow shadow;
+        const uint8_t initial[] = {1, 2, 3, 4};
+        shadow.allocate(1, sizeof(initial), initial);
+        uint8_t bytes[4]{};
+        assert(shadow.read(1, 0, 4, bytes) && std::memcmp(bytes, initial, 4) == 0);
+        const uint8_t changed = 9;
+        shadow.write(1, 1, 1, &changed);
+        assert(shadow.read(1, 0, 4, bytes) && bytes[0] == 1 && bytes[1] == 9 && bytes[2] == 3);
+        assert(!shadow.read(1, 3, 2, bytes));
+        shadow.erase(1);
+        assert(!shadow.read(1, 0, 4, bytes));
+        shadow.allocate(1, 4, nullptr);
+        assert(shadow.read(1, 0, 4, bytes) && bytes[1] == 0);
+        shadow.allocate(1, 2 * 1024 * 1024, nullptr);
+        assert(!shadow.read(1, 0, 4, bytes));
+    }
     {
         const std::vector<uint32_t> shader = {
             0x07230203, 0x10000, 0, 14, 0,
@@ -36,8 +68,10 @@ int main(int argc, char** argv)
         };
         assert(OpenGL::VertexInputConversion::rewrite(shader, {}) == shader);
         assert(OpenGL::VertexInputConversion::rewrite(shader, {{3, true}}) == shader);
+        assert(OpenGL::VertexInputConversion::integer_inputs(shader).empty());
         for (bool signed_input : {false, true}) {
             const auto converted = OpenGL::VertexInputConversion::rewrite(shader, {{11, signed_input}});
+            assert(OpenGL::VertexInputConversion::integer_inputs(converted).at(11) == signed_input);
             size_t conversions = 0, integers = 0;
             bool type_seen = false;
             for (size_t at = 5; at < converted.size(); at += converted[at] >> 16) {

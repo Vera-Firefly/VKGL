@@ -9,6 +9,7 @@
 #include "Anvil/include/wrappers/device.h"
 #include "Anvil/include/wrappers/instance.h"
 #include "Anvil/include/wrappers/buffer.h"
+#include "Anvil/include/wrappers/command_buffer.h"
 #include "Anvil/include/wrappers/image.h"
 #include "Anvil/include/misc/formats.h"
 #include "Common/logger.h"
@@ -108,6 +109,7 @@ void OpenGL::VKBackend::buffer_data(const GLuint&     in_id,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     m_mapped_buffers.erase(in_id);
+    m_buffer_shadow.allocate(in_id, static_cast<size_t>(in_size), in_data_ptr);
     m_frontend_ptr->get_buffer_manager_ptr()->set_mapping(in_id, nullptr, 0, 0, BufferAccess::Read_Write, 0);
 
     // Empty stores are legal in GL, but Vulkan buffers must have nonzero size.
@@ -151,6 +153,7 @@ void OpenGL::VKBackend::buffer_sub_data(const GLuint&     in_id,
                                         const void*       in_data_ptr)
 {
     FUN_ENTRY(DEBUG_DEPTH);
+    m_buffer_shadow.write(in_id, static_cast<size_t>(in_start_offset), static_cast<size_t>(in_size), in_data_ptr);
     
     OpenGL::DataUniquePtr data_ptr(nullptr,
                                    [](void* in_ptr){if (in_ptr != nullptr) { delete [] reinterpret_cast<unsigned char*>(in_ptr);} });
@@ -365,6 +368,7 @@ void OpenGL::VKBackend::copy_buffer_sub_data(const GLuint&     in_read_buffer_id
         state->set_error(ErrorCode::Invalid_Value); return;
     }
     if (!in_size) return;
+    m_buffer_shadow.erase(in_write_buffer_id);
     m_scheduler_ptr->submit(CommandBaseUniquePtr(new CopyBufferSubDataCommand(
         manager->acquire_current_latest_snapshot_reference(in_read_buffer_id), in_read_offset, in_size,
         manager->acquire_current_latest_snapshot_reference(in_write_buffer_id), in_write_offset),
@@ -836,6 +840,10 @@ end:
 bool OpenGL::VKBackend::init_anvil()
 {
     FUN_ENTRY(DEBUG_DEPTH);
+
+    #if defined(__ANDROID__)
+    Anvil::CommandBufferBase::disable_comand_stashing();
+    #endif
     
     const Anvil::PhysicalDevice* physical_device_ptr = nullptr;
     bool                         result              = false;
@@ -1219,13 +1227,13 @@ void* OpenGL::VKBackend::map_buffer(const GLuint&               in_id,
     PerfScope profile("map_buffer", &m_profile_map_ms);
     ++m_profile_maps;
     // Invalidated writes are copied into the ordered command stream on unmap.
-    // Only reads and preserved contents require completion before mapping.
+    // Preserved contents use the CPU copy when no GPU write has invalidated it.
     const bool preserve_contents = !(in_flags & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT));
-    if (preserve_contents) finish();
     MappedBuffer mapping;
     mapping.offset = in_start_offset; mapping.access = in_access; mapping.flags = in_flags;
     mapping.bytes.resize(static_cast<size_t>(in_length));
-    if (preserve_contents) {
+    if (preserve_contents && !m_buffer_shadow.read(in_id, in_start_offset, in_length, mapping.bytes.data())) {
+        finish();
         auto frontend = manager->acquire_current_latest_snapshot_reference(in_id);
         const auto& payload = frontend->get_payload();
         auto backend = m_buffer_manager_ptr->acquire_object(payload.id, payload.object_creation_time, payload.time_marker);
@@ -1430,17 +1438,13 @@ void OpenGL::VKBackend::on_objects_destroyed(const OpenGL::ObjectType& in_object
     {
         case OpenGL::ObjectType::Buffer:
         {
-            auto gl_buffer_manager_ptr = m_frontend_ptr->get_buffer_manager_ptr();
-
             for (uint32_t n_id = 0;
                           n_id < in_n_ids;
                         ++n_id)
             {
                 const auto object_id            = in_ids_ptr[n_id];
                 m_mapped_buffers.erase(object_id);
-                const auto object_creation_time = gl_buffer_manager_ptr->get_object_creation_time(object_id);
-                // Retire only after queued uploads and draws acquire their references.
-                m_scheduler_ptr->submit(CommandBaseUniquePtr(new DeleteBufferCommand(object_id, object_creation_time), std::default_delete<CommandBase>()));
+                m_buffer_shadow.erase(object_id);
             }
 
             break;
@@ -1706,6 +1710,10 @@ void OpenGL::VKBackend::set_frontend_callback(const OpenGL::IContextObjectManage
     m_frontend_ptr->get_texture_manager_ptr()->set_deletion_callback([this](GLuint id, TimeMarker creation) {
         m_image_manager_ptr->destroy_object(id, creation);
     });
+    m_frontend_ptr->get_buffer_manager_ptr()->set_deletion_callback([this](GLuint id, TimeMarker creation) {
+        if (m_buffer_manager_ptr)
+            m_buffer_manager_ptr->destroy_object(id, creation);
+    });
     m_frontend_ptr->get_renderbuffer_manager_ptr()->set_deletion_callback([this](GLuint id, TimeMarker creation) {
         m_image_manager_ptr->destroy_object(id, creation);
     });
@@ -1875,6 +1883,114 @@ void OpenGL::VKBackend::upload_texture_2d(GLuint id, GLint level, GLint x, GLint
         std::move(reference), level, x, y, width, height, std::move(converted), layer)));
 }
 
+void OpenGL::VKBackend::upload_texture_3d(GLuint id, GLint level, GLint x, GLint y, GLint z,
+                                         GLsizei width, GLsizei height, GLsizei depth,
+                                         PixelFormat format, PixelType type, const void* pixels,
+                                         bool allocate_only)
+{
+    PerfScope profile("texture_upload", &m_profile_upload_ms);
+    ++m_profile_uploads;
+    auto state_manager = m_frontend_ptr->get_state_manager_ptr();
+    auto error = [&](ErrorCode code) { state_manager->set_error(code); };
+    if (level < 0 || x < 0 || y < 0 || z < 0 || width < 0 || height < 0 || depth < 0) {
+        error(ErrorCode::Invalid_Value); return;
+    }
+    if (!width || !height || !depth) return;
+    auto textures = m_frontend_ptr->get_texture_manager_ptr();
+    TextureTarget target;
+    textures->get_texture_target(id, &target);
+    if (target != TextureTarget::_3D) { error(ErrorCode::Invalid_Operation); return; }
+    auto reference = textures->acquire_current_latest_snapshot_reference(id);
+    const auto& payload = reference->get_payload();
+    const std::vector<TextureMipStateUniquePtr>* mips = nullptr;
+    textures->get_texture_mip_state_ptr(id, &payload.time_marker, nullptr, &mips);
+    if (!mips || size_t(level) >= mips->size() || !mips->at(level) || !mips->at(0) ||
+        !mips->at(0)->width || !mips->at(0)->height || !mips->at(0)->depth) {
+        error(ErrorCode::Invalid_Operation); return;
+    }
+    const auto& base = *mips->at(0);
+    const auto& mip = *mips->at(level);
+    if (uint64_t(x) + width > mip.width || uint64_t(y) + height > mip.height || uint64_t(z) + depth > mip.depth) {
+        error(ErrorCode::Invalid_Value); return;
+    }
+    const auto shift = std::min(level, 31);
+    if (mip.width != std::max(1u, base.width >> shift) || mip.height != std::max(1u, base.height >> shift) ||
+        mip.depth != std::max(1u, base.depth >> shift) || mip.internal_format != base.internal_format) {
+        error(ErrorCode::Invalid_Operation); return;
+    }
+    const auto destination_format = m_format_manager_ptr->get_best_fit_anvil_format(
+        base.internal_format, Anvil::FormatFeatureFlagBits::SAMPLED_IMAGE_BIT);
+    const auto* state = state_manager->get_state();
+    const auto* pbo = state->nonindexed_buffer_proxy_binding_ptrs[static_cast<size_t>(BufferTarget::Pixel_Unpack_Buffer)].get();
+    const bool has_pbo = pbo && pbo->get_payload().id != 0;
+    std::vector<uint8_t> converted;
+    if (!has_pbo && !pixels) {
+        if (!allocate_only) { error(ErrorCode::Invalid_Value); return; }
+    } else {
+        unsigned channels = 0, component_bytes = 0;
+        PixelType required_type = PixelType::Unknown;
+        uint32_t alpha = 0;
+        switch (destination_format) {
+            case Anvil::Format::R8_UNORM: channels = 1; break;
+            case Anvil::Format::R8G8_UNORM: channels = 2; break;
+            case Anvil::Format::R8G8B8_UNORM: channels = 3; break;
+            case Anvil::Format::R8G8B8A8_UNORM: channels = 4; break;
+            case Anvil::Format::R16_SFLOAT: channels = 1; component_bytes = 2; break;
+            case Anvil::Format::R16G16_SFLOAT: channels = 2; component_bytes = 2; break;
+            case Anvil::Format::R16G16B16_SFLOAT: channels = 3; component_bytes = 2; break;
+            case Anvil::Format::R16G16B16A16_SFLOAT: channels = 4; component_bytes = 2; break;
+            case Anvil::Format::R32_SFLOAT: channels = 1; component_bytes = 4; break;
+            case Anvil::Format::R32G32_SFLOAT: channels = 2; component_bytes = 4; break;
+            case Anvil::Format::R32G32B32_SFLOAT: channels = 3; component_bytes = 4; break;
+            case Anvil::Format::R32G32B32A32_SFLOAT: channels = 4; component_bytes = 4; break;
+            default: error(ErrorCode::Invalid_Operation); return;
+        }
+        if (!component_bytes) { component_bytes = 1; required_type = PixelType::Unsigned_Byte; alpha = 255; }
+        else if (component_bytes == 2) { required_type = PixelType::Half_Float; alpha = 0x3c00; }
+        else { required_type = PixelType::Float; alpha = 0x3f800000; }
+        const auto src_channels = TextureUpload::components(format);
+        if (type != required_type || !src_channels || format == PixelFormat::BGR || format == PixelFormat::BGRA) {
+            error(ErrorCode::Invalid_Operation); return;
+        }
+        const auto& pixel_store = state_manager->get_pixel_store_state();
+        TextureUpload::Unpack unpack = {pixel_store.unpack_alignment, pixel_store.unpack_row_length,
+            pixel_store.unpack_skip_rows, pixel_store.unpack_skip_pixels, pixel_store.unpack_swap_bytes};
+        std::vector<uint8_t> pbo_data;
+        if (has_pbo) {
+            finish();
+            size_t stride, image_stride, offset, required;
+            if (!TextureUpload::volume_layout(width, height, depth, src_channels * component_bytes, unpack,
+                    pixel_store.unpack_image_height, pixel_store.unpack_skip_images, stride, image_stride, offset, required)) {
+                error(ErrorCode::Invalid_Operation); return;
+            }
+            const auto& buffer_payload = pbo->get_payload();
+            const auto pointer_offset = reinterpret_cast<uintptr_t>(pixels);
+            const auto buffer_size = m_frontend_ptr->get_buffer_manager_ptr()->get_buffer_size(buffer_payload.id, nullptr);
+            if (pointer_offset > buffer_size || required > buffer_size - pointer_offset ||
+                m_frontend_ptr->get_buffer_manager_ptr()->get_buffer_map_pointer(buffer_payload.id, nullptr)) {
+                error(ErrorCode::Invalid_Operation); return;
+            }
+            auto latest = m_frontend_ptr->get_buffer_manager_ptr()->acquire_current_latest_snapshot_reference(buffer_payload.id);
+            const auto& latest_payload = latest->get_payload();
+            auto buffer = m_buffer_manager_ptr->acquire_object(latest_payload.id, latest_payload.object_creation_time, latest_payload.time_marker);
+            pbo_data.resize(required);
+            if (!buffer || !buffer->get_payload().buffer_ptr->read(pointer_offset, required, pbo_data.data(),
+                    m_device_ptr->get_queue(Anvil::QueueFamilyType::UNIVERSAL, 0))) {
+                error(ErrorCode::Invalid_Operation); return;
+            }
+            pixels = pbo_data.data();
+        }
+        if (!TextureUpload::copy_volume(pixels, width, height, depth, src_channels, channels, component_bytes, alpha,
+                unpack, pixel_store.unpack_image_height, pixel_store.unpack_skip_images, converted)) {
+            error(ErrorCode::Invalid_Operation); return;
+        }
+    }
+    auto command = new UploadTexture2DCommand(std::move(reference), level, x, y, width, height, std::move(converted));
+    command->z = z;
+    command->depth = depth;
+    m_scheduler_ptr->submit(CommandBaseUniquePtr(command));
+}
+
 void OpenGL::VKBackend::tex_image_3d(const GLuint&                 in_id,
                                      const GLint&                  in_level,
                                      const OpenGL::InternalFormat& in_internalformat,
@@ -1887,8 +2003,7 @@ void OpenGL::VKBackend::tex_image_3d(const GLuint&                 in_id,
                                      const void*                   in_pixels_ptr)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
-    vkgl_not_implemented();
+    upload_texture_3d(in_id, in_level, 0, 0, 0, in_width, in_height, in_depth, in_format, in_type, in_pixels_ptr, true);
 }
 
 void OpenGL::VKBackend::tex_sub_image_1d(const GLuint&              in_id,
@@ -1900,7 +2015,6 @@ void OpenGL::VKBackend::tex_sub_image_1d(const GLuint&              in_id,
                                          const void*                in_pixels)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
     vkgl_not_implemented();
 }
 
@@ -1934,7 +2048,7 @@ void OpenGL::VKBackend::tex_sub_image_3d(const GLuint&              in_id,
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-    vkgl_not_implemented();
+    upload_texture_3d(in_id, in_level, in_xoffset, in_yoffset, in_zoffset, in_width, in_height, in_depth, in_format, in_type, in_pixels, false);
 }
 
 void OpenGL::VKBackend::generate_mipmap(const GLuint&              in_id)
@@ -2186,8 +2300,20 @@ bool OpenGL::VKBackend::update_texture_reference_for_uniform_resources(const Ope
             return nullptr;
         }
         const auto& unit = frontend_context_state_ptr->texture_image_units[texture_unit];
-        const auto texture_id = target == TextureTarget::Cube_Map ? unit.binding_cube_map :
-            target == TextureTarget::Texture_Buffer ? unit.binding_texture_buffer : unit.binding_2d;
+        GLuint texture_id = 0;
+        switch (target) {
+            case TextureTarget::_1D: texture_id = unit.binding_1d; break;
+            case TextureTarget::_1D_Array: texture_id = unit.binding_1d_array; break;
+            case TextureTarget::_2D: texture_id = unit.binding_2d; break;
+            case TextureTarget::_2D_Array: texture_id = unit.binding_2d_array; break;
+            case TextureTarget::_2D_Multisample: texture_id = unit.binding_2d_multisample; break;
+            case TextureTarget::_2D_Multisample_Array: texture_id = unit.binding_2d_multisample_array; break;
+            case TextureTarget::_3D: texture_id = unit.binding_3d; break;
+            case TextureTarget::Cube_Map: texture_id = unit.binding_cube_map; break;
+            case TextureTarget::Rectangle: texture_id = unit.binding_rectangle; break;
+            case TextureTarget::Texture_Buffer: texture_id = unit.binding_texture_buffer; break;
+            default: return nullptr;
+        }
         if (texture_id == 0) return nullptr;
         bindings->sampled_samplers.push_back(m_frontend_ptr->get_texture_manager_ptr()->capture_sampler(texture_unit));
         return m_frontend_ptr->get_texture_manager_ptr()->acquire_current_latest_snapshot_reference(texture_id);

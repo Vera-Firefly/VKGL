@@ -23,6 +23,58 @@ inline unsigned components(PixelFormat format) {
     }
 }
 
+inline bool source_layout(size_t width, size_t height, unsigned channels, const Unpack& unpack,
+                          size_t& stride, size_t& offset, size_t& size);
+
+inline bool volume_layout(size_t width, size_t height, size_t depth, unsigned pixel_bytes,
+                          const Unpack& unpack, size_t image_height, size_t skip_images,
+                          size_t& stride, size_t& image_stride, size_t& offset, size_t& size) {
+    if (!depth || !source_layout(width, height, pixel_bytes, unpack, stride, offset, size)) return false;
+    const size_t limit = std::numeric_limits<size_t>::max();
+    const size_t rows = image_height ? image_height : height;
+    if (rows > limit / stride) return false;
+    image_stride = rows * stride;
+    if (skip_images > (limit - size) / image_stride) return false;
+    const size_t skip = skip_images * image_stride;
+    offset += skip;
+    size += skip;
+    if (depth - 1 > (limit - size) / image_stride) return false;
+    size += (depth - 1) * image_stride;
+    return true;
+}
+
+inline bool copy_volume(const void* source, size_t width, size_t height, size_t depth,
+                        unsigned src_channels, unsigned dst_channels, unsigned component_bytes, uint32_t alpha,
+                        const Unpack& unpack, size_t image_height, size_t skip_images,
+                        std::vector<uint8_t>& output) {
+    if (!source || !src_channels || src_channels > 4 || !dst_channels || dst_channels > 4 ||
+        (component_bytes != 1 && component_bytes != 2 && component_bytes != 4)) return false;
+    size_t stride, image_stride, offset, size;
+    if (!volume_layout(width, height, depth, src_channels * component_bytes, unpack,
+                       image_height, skip_images, stride, image_stride, offset, size)) return false;
+    const size_t limit = std::numeric_limits<size_t>::max();
+    if (width > limit / dst_channels / component_bytes / height / depth) return false;
+    output.resize(width * height * depth * dst_channels * component_bytes);
+    const auto* input = static_cast<const uint8_t*>(source) + offset;
+    auto* destination = output.data();
+    for (size_t z = 0; z < depth; ++z)
+        for (size_t y = 0; y < height; ++y)
+            for (size_t x = 0; x < width; ++x)
+                for (unsigned c = 0; c < dst_channels; ++c) {
+                    uint32_t value = c == 3 ? alpha : 0;
+                    if (c < src_channels) {
+                        const auto* component = input + z * image_stride + y * stride + (x * src_channels + c) * component_bytes;
+                        if (unpack.swap_bytes)
+                            for (unsigned b = 0; b < component_bytes; ++b)
+                                reinterpret_cast<uint8_t*>(&value)[b] = component[component_bytes - b - 1];
+                        else memcpy(&value, component, component_bytes);
+                    }
+                    memcpy(destination, &value, component_bytes);
+                    destination += component_bytes;
+                }
+    return true;
+}
+
 // Compute the last byte read, including GL row padding and skipped pixels.
 inline bool source_layout(size_t width, size_t height, unsigned channels, const Unpack& unpack,
                           size_t& stride, size_t& offset, size_t& size) {

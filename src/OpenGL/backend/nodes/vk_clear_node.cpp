@@ -126,6 +126,10 @@ void OpenGL::VKNodes::Clear::init_info()
                         ++n_draw_buffer)
             {
                 const auto& current_draw_buffer = fb_state_ptr->draw_buffer_per_color_output.at(n_draw_buffer);
+                if (current_draw_buffer == OpenGL::DrawBuffer::None)
+                {
+                    continue;
+                }
     
                 switch (current_draw_buffer)
                 {
@@ -228,12 +232,17 @@ void OpenGL::VKNodes::Clear::init_info()
             {
                 const auto& current_draw_buffer = fb_state_ptr->draw_buffer_per_color_output.at(n_draw_buffer);
                 uint32_t n_attachment				= (static_cast<uint32_t>(current_draw_buffer) - static_cast<uint32_t>(OpenGL::DrawBuffer::Color_Attachment0) );
+                if (current_draw_buffer == OpenGL::DrawBuffer::None)
+                {
+                    continue;
+                }
                 if (n_attachment >= fb_state_ptr->color_attachments.size() )
                 {
-                	n_attachment = 0;
+                    continue;
                 }
                 
                 auto gl_attachment_type				= fb_state_ptr->color_attachments.at(n_attachment).type;
+                if (gl_attachment_type == OpenGL::FramebufferAttachmentObjectType::None) continue;
                 vkgl_assert(gl_attachment_type != OpenGL::FramebufferAttachmentObjectType::Framebuffer_Default);
                 if (gl_attachment_type != OpenGL::FramebufferAttachmentObjectType::Framebuffer_Default)
                 {
@@ -260,6 +269,13 @@ void OpenGL::VKNodes::Clear::init_info()
                                                                                                                           gl_object_creation_time,
                                                                                                                           gl_object_snapshot_time);
                         vkgl_assert(vk_image_reference_ptr != nullptr);
+                        if (!vk_image_reference_ptr)
+                        {
+                            state_manager_ptr->set_error(OpenGL::ErrorCode::Out_Of_Memory);
+                            m_info_ptr->inputs.clear();
+                            m_backend_image_reference_ptrs.clear();
+                            return;
+                        }
                         
                         {
                             subresource_range.base_array_layer = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_base_layer();
@@ -364,6 +380,13 @@ void OpenGL::VKNodes::Clear::init_info()
                                                                                                                       gl_object_creation_time,
                                                                                                                       gl_object_snapshot_time);
                     vkgl_assert(vk_image_reference_ptr != nullptr);
+                    if (!vk_image_reference_ptr)
+                    {
+                        state_manager_ptr->set_error(OpenGL::ErrorCode::Out_Of_Memory);
+                        m_info_ptr->inputs.clear();
+                        m_backend_image_reference_ptrs.clear();
+                        return;
+                    }
                     
                     {
                         subresource_range.base_array_layer = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_base_layer();
@@ -419,6 +442,13 @@ void OpenGL::VKNodes::Clear::init_info()
                                                                                                                       gl_object_creation_time,
                                                                                                                       gl_object_snapshot_time);
                     vkgl_assert(vk_image_reference_ptr != nullptr);
+                    if (!vk_image_reference_ptr)
+                    {
+                        state_manager_ptr->set_error(OpenGL::ErrorCode::Out_Of_Memory);
+                        m_info_ptr->inputs.clear();
+                        m_backend_image_reference_ptrs.clear();
+                        return;
+                    }
                     
                     {
                         subresource_range.base_array_layer = vk_image_reference_ptr->get_payload().image_view_ptr->get_create_info_ptr()->get_base_layer();

@@ -18,7 +18,6 @@ namespace OpenGL
         ACQUIRE_SWAPCHAIN_IMAGE,
         BUFFER_DATA,
         BUFFER_SUB_DATA,
-        DELETE_BUFFER,
         CLEAR,
         BLIT_FRAMEBUFFER,
         COMPRESSED_TEX_IMAGE_1D,
@@ -91,13 +90,6 @@ namespace OpenGL
 
     typedef std::unique_ptr<CommandBase, std::function<void(CommandBase*) > > CommandBaseUniquePtr;
 
-    struct DeleteBufferCommand : CommandBase {
-        GLuint id;
-        TimeMarker creation_time;
-        DeleteBufferCommand(GLuint buffer, TimeMarker creation)
-            : CommandBase(CommandType::DELETE_BUFFER), id(buffer), creation_time(creation) {}
-    };
-
     struct RetirePresentCommand : CommandBase {
         VKGL::Fence* target;
         VKGL::Fence* completion;
@@ -109,6 +101,8 @@ namespace OpenGL
         GLTextureReferenceUniquePtr texture;
         uint32_t level, width, height, layer;
         int32_t x, y;
+        uint32_t depth = 1;
+        int32_t z = 0;
         std::vector<uint8_t> bytes;
 
         UploadTexture2DCommand(GLTextureReferenceUniquePtr reference, uint32_t mip, int32_t offset_x,
