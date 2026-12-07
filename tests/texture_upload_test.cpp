@@ -4,6 +4,13 @@
 
 using namespace OpenGL;
 int main() {
+    size_t staging;
+    for (size_t used : {size_t(0), size_t(262144), size_t(287628), size_t(524291)}) {
+        assert(TextureUpload::staging_offset(used, staging));
+        assert(staging >= used && staging - used < 48);
+        for (size_t texel : {1, 2, 3, 4, 6, 8, 12, 16}) assert(staging % texel == 0);
+    }
+    assert(!TextureUpload::staging_offset(SIZE_MAX, staging));
     std::vector<uint8_t> output;
     TextureUpload::Unpack unpack = {4, 0, 0, 0, false};
     const uint8_t rgb[] = {1,2,3, 4,5,6, 7,8,9, 90,90,90, 10,11,12, 13,14,15, 16,17,18};

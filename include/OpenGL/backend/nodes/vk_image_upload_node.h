@@ -2,6 +2,7 @@
 #define VKGL_VK_IMAGE_UPLOAD_NODE_H
 
 #include "OpenGL/backend/vk_frame_graph_node.h"
+#include "OpenGL/texture_upload.h"
 #include "Anvil/include/misc/buffer_create_info.h"
 #include "Anvil/include/wrappers/buffer.h"
 #include "Anvil/include/wrappers/command_buffer.h"
@@ -36,7 +37,9 @@ namespace OpenGL { namespace VKNodes {
                         copy.image_offset.z < int64_t(other.image_offset.z) + other.image_extent.depth &&
                         other.image_offset.z < int64_t(copy.image_offset.z) + copy.image_extent.depth)
                         return false;
-            const size_t offset = (m_upload->bytes.size() + 11) / 12 * 12;
+            size_t offset;
+            if (!TextureUpload::staging_offset(m_upload->bytes.size(), offset) ||
+                next.m_upload->bytes.size() > m_upload->bytes.max_size() - offset) return false;
             m_upload->bytes.resize(offset + next.m_upload->bytes.size());
             if (!next.m_upload->bytes.empty())
                 memcpy(m_upload->bytes.data() + offset, next.m_upload->bytes.data(), next.m_upload->bytes.size());

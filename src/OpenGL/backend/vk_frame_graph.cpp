@@ -2344,8 +2344,8 @@ bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNod
         auto* upload = static_cast<VKNodes::ImageUpload*>(node.get());
         const auto& bytes = upload->get_upload_bytes();
         if (bytes.empty()) continue;
-        // Copies require offsets divisible by four and by the uncompressed texel size (1..4).
-        const size_t offset = (upload_bytes.size() + 11) / 12 * 12;
+        size_t offset;
+        if (!TextureUpload::staging_offset(upload_bytes.size(), offset)) return false;
         if (bytes.size() > upload_bytes.max_size() - offset) return false;
         upload_bytes.resize(offset + bytes.size());
         memcpy(upload_bytes.data() + offset, bytes.data(), bytes.size());

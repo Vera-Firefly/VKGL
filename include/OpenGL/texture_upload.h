@@ -8,6 +8,14 @@
 #include <vector>
 
 namespace OpenGL { namespace TextureUpload {
+inline bool staging_offset(size_t used, size_t& offset) {
+    // Align copies for uncompressed texels of 1, 2, 3, 4, 6, 8, 12 or 16 bytes.
+    constexpr size_t alignment = 48;
+    if (used > std::numeric_limits<size_t>::max() - (alignment - 1)) return false;
+    offset = (used + alignment - 1) / alignment * alignment;
+    return true;
+}
+
 struct Unpack {
     size_t alignment, row_length, skip_rows, skip_pixels;
     bool swap_bytes;
