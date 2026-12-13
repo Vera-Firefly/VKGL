@@ -1354,6 +1354,7 @@ Anvil::ImageSubresourceRange Anvil::Image::get_subresource_range() const
     switch (m_create_info_ptr->get_format() )
     {
         case Anvil::Format::D16_UNORM:
+        case Anvil::Format::X8_D24_UNORM_PACK32:
         case Anvil::Format::D32_SFLOAT:
         {
             result.aspect_mask = Anvil::ImageAspectFlagBits::DEPTH_BIT;

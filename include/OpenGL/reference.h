@@ -8,6 +8,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 
@@ -20,31 +21,56 @@ namespace OpenGL
 
     extern const OpenGL::TimeMarker LATEST_SNAPSHOT_AVAILABLE;
 
+    template<typename Reference>
+    class ReferenceDeleter
+    {
+    public:
+        ReferenceDeleter() = default;
+        ReferenceDeleter(std::default_delete<Reference>) noexcept {}
+
+        template<typename Callback, typename = typename std::enable_if<
+            std::is_convertible<Callback, void (*)(Reference*)>::value>::type>
+        ReferenceDeleter(Callback callback) noexcept : m_destroy(callback) {}
+
+        void operator()(Reference* reference) const { m_destroy(reference); }
+
+    private:
+        static void destroy(Reference* reference) { delete reference; }
+        void (*m_destroy)(Reference*) = destroy;
+    };
+
     template<typename Payload>
     class ReferenceBase
     {
     public:
         /* Public functions */
 
-        typedef std::unique_ptr<ReferenceBase<Payload>, std::function<void(ReferenceBase<Payload>*)> > ReferenceUniquePtr;
+        typedef std::unique_ptr<ReferenceBase<Payload>, ReferenceDeleter<ReferenceBase<Payload>>> ReferenceUniquePtr;
 
-        ReferenceBase(const Payload&                                in_payload,
-                      std::function<void(ReferenceBase<Payload>*) > in_on_reference_created_func,
-                      std::function<void(ReferenceBase<Payload>*) > in_on_reference_destroyed_func,
-                      std::function<ReferenceUniquePtr(Payload)>    in_acquire_reference_func)
-            :m_acquire_reference_func     (std::move(in_acquire_reference_func)),
-             m_on_reference_created_func  (std::move(in_on_reference_created_func)),
-             m_on_reference_destroyed_func(std::move(in_on_reference_destroyed_func)),
+        using ReferenceCallback = void (*)(void*, void*, ReferenceBase*);
+        using AcquireCallback = ReferenceUniquePtr (*)(void*, void*, const Payload&);
+
+        ReferenceBase(const Payload&    in_payload,
+                      void*             in_owner,
+                      void*             in_object,
+                      ReferenceCallback in_on_reference_created_func,
+                      ReferenceCallback in_on_reference_destroyed_func,
+                      AcquireCallback   in_acquire_reference_func)
+            :m_owner                     (in_owner),
+             m_object                    (in_object),
+             m_acquire_reference_func     (in_acquire_reference_func),
+             m_on_reference_destroyed_func(in_on_reference_destroyed_func),
              m_payload                    (in_payload)
         {
-            m_on_reference_created_func(this);
+            if (in_on_reference_created_func != nullptr)
+                in_on_reference_created_func(m_owner, m_object, this);
         }
 
         ~ReferenceBase()
         {
             if (m_on_reference_destroyed_func != nullptr)
             {
-                m_on_reference_destroyed_func(this);
+                m_on_reference_destroyed_func(m_owner, m_object, this);
             }
         }
 
@@ -53,7 +79,7 @@ namespace OpenGL
             /* When cloning, make sure to create a reference that points to exactly the same snapshot
              * of the same object this reference is pointing at!
              */
-            return m_acquire_reference_func(m_payload);
+            return m_acquire_reference_func(m_owner, m_object, m_payload);
         }
 
         const Payload& get_payload() const
@@ -76,9 +102,10 @@ namespace OpenGL
         ReferenceBase<Payload>& operator=(const ReferenceBase<Payload>&);
 
         /* Private variables */
-        std::function<ReferenceUniquePtr(Payload)>    m_acquire_reference_func;
-        std::function<void(ReferenceBase<Payload>*) > m_on_reference_created_func;
-        std::function<void(ReferenceBase<Payload>*) > m_on_reference_destroyed_func;
+        void* m_owner;
+        void* m_object;
+        AcquireCallback m_acquire_reference_func;
+        ReferenceCallback m_on_reference_destroyed_func;
 
         const Payload m_payload;
     };

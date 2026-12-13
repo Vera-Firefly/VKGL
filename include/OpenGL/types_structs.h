@@ -954,17 +954,18 @@ namespace OpenGL
         // The accompanying context snapshot retains the program and VAO versions.
         OpenGL::GLPayload program_payload;
         OpenGL::GLPayload vao_payload;
+        const VertexArrayObjectState* vao_state = nullptr;
         // Capture buffer storage at draw submission, independently of VAO pointer setup.
-        std::vector<OpenGL::GLBufferReferenceUniquePtr> owned_vertex_buffer_references;
+        std::vector<std::shared_ptr<OpenGL::GLBufferReference>> owned_vertex_buffer_references;
         std::vector<OpenGL::GLBufferReference*> vertex_buffer_references;
-        OpenGL::GLBufferReferenceUniquePtr index_buffer_reference;
+        std::shared_ptr<OpenGL::GLBufferReference> index_buffer_reference;
         struct UniformResourceRange
         {
             size_t offset = 0;
             size_t count = 0;
         };
         std::vector<UniformResourceRange> uniform_resource_ranges;
-        std::vector<OpenGL::GLTextureReferenceUniquePtr> sampled_textures;
+        std::vector<std::shared_ptr<OpenGL::GLTextureReference>> sampled_textures;
         std::vector<std::shared_ptr<const TextureState>> sampled_samplers;
         std::vector<std::shared_ptr<UniformBufferSnapshot>> uniform_snapshots;
         std::shared_ptr<UniformBufferSnapshot> vertex_constants;
@@ -992,7 +993,6 @@ namespace OpenGL
                 else snapshot_count += resource.buffer_blocks.size();
             }
             sampled_textures.reserve(texture_count);
-            sampled_samplers.reserve(texture_count);
             uniform_snapshots.reserve(snapshot_count);
             for (size_t i = 0; i < resources.size(); ++i)
             {
@@ -1030,7 +1030,7 @@ namespace OpenGL
         }
     } GLContextStateBindingReferences;
 
-    typedef std::unique_ptr<GLContextStateBindingReferences, std::function<void(GLContextStateBindingReferences*)> > GLContextStateBindingReferencesUniquePtr;
+    typedef std::unique_ptr<GLContextStateBindingReferences> GLContextStateBindingReferencesUniquePtr;
 
     struct PixelStoreState
     {
@@ -1175,10 +1175,11 @@ namespace OpenGL
 
         ContextState           (const ContextState&           in_context_state,
                                 const bool&                   in_convert_from_proxy_to_nonproxy,
-                                const IContextObjectManagers* in_frontend_object_managers_ptr);
+                                const IContextObjectManagers* in_frontend_object_managers_ptr,
+                                bool                          draw_state_only = false);
         ContextState& operator=(const ContextState&           in_context_state);
         ContextState& copy_from(const ContextState& state, bool resolve,
-                                const IContextObjectManagers* managers);
+                                const IContextObjectManagers* managers, bool draw_state_only = false);
 
         ~ContextState();
     } ContextState;

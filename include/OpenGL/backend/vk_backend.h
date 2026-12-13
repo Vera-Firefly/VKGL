@@ -480,6 +480,7 @@ namespace OpenGL
         };
         std::unordered_map<GLuint, MappedBuffer> m_mapped_buffers;
         BufferShadow m_buffer_shadow;
+        std::map<Anvil::Format, std::shared_ptr<DepthMipmapPipeline>> m_depth_mipmap_pipelines;
 
         VKBufferManagerUniquePtr                                      m_buffer_manager_ptr;
         std::unordered_map<OpenGL::BackendCapability, CapabilityData> m_capabilities;

@@ -683,85 +683,94 @@ uint32_t OpenGL::VKGFXPipelineManager::GFXPipelineProps::get_tightly_packed_stri
     return result;
 }
 
-std::string OpenGL::VKGFXPipelineManager::GLState::get_key(const OpenGL::GLVAOManager* vao_manager) const
+void OpenGL::VKGFXPipelineManager::build_state_key(const ContextState& state,
+                                                    const GLContextStateBindingReferences& bindings,
+                                                    const VertexArrayObjectState& vao,
+                                                    std::string& key)
 {
-    const OpenGL::VertexArrayObjectState* vao = nullptr;
-    vao_manager->get_vao_state_ptr(vao_reference_payload.id, &vao_reference_payload.time_marker, &vao);
-    std::string key;
-    key.reserve(512 + user_clip_planes_enabled.size() + vao->vertex_attribute_arrays.size() * 24);
-    auto append = [&key](const auto& value) { key.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
-    append(is_blend_enabled);
-    for (const auto& blend : draw_buffer_blend) {
+    // Serialize fields without struct padding or a string append per scalar. Leave
+    // room for the usual attribute layout; grow safely for larger state keys.
+    key.resize(512 + state.user_clip_planes_enabled.size() + vao.vertex_attribute_arrays.size() * 24);
+    size_t used = 0;
+    auto append = [&](const auto& value) {
+        if (used + sizeof(value) > key.size()) key.resize(key.size() * 2);
+        std::memcpy(key.data() + used, &value, sizeof(value));
+        used += sizeof(value);
+    };
+    const auto front_face = state.draw_framebuffer_proxy_reference_ptr->get_payload().id == 0 ? state.front_face :
+        (state.front_face == FrontFaceOrientation::Clockwise ? FrontFaceOrientation::Counter_Clockwise : FrontFaceOrientation::Clockwise);
+    append(state.is_blend_enabled);
+    for (const auto& blend : state.draw_buffer_blend) {
         append(blend.enabled); append(blend.rgb); append(blend.alpha);
         append(blend.src_rgb); append(blend.dst_rgb); append(blend.src_alpha); append(blend.dst_alpha);
     }
-    append(is_color_logic_op_enabled);
-    append(is_cull_face_enabled);
-    append(is_depth_clamp_enabled);
-    append(is_depth_test_enabled);
-    append(is_framebuffer_srgb_enabled);
-    append(is_line_smooth_enabled);
-    append(is_multisample_enabled);
-    append(is_polygon_offset_fill_enabled);
-    append(is_polygon_offset_line_enabled);
-    append(is_polygon_offset_point_enabled);
-    append(is_polygon_smooth_enabled);
-    append(is_primitive_restart_enabled);
-    append(is_program_point_size_enabled);
-    append(is_sample_alpha_to_coverage_enabled);
-    append(is_sample_alpha_to_one_enabled);
-    append(is_sample_coverage_enabled);
-    append(is_sample_coverage_invert_enabled);
-    append(is_sample_mask_enabled);
-    append(is_scissor_test_enabled);
-    append(is_stencil_test_enabled);
-    append(is_texture_cube_map_seamless_enabled);
-    append(primitive_restart_index);
-    append(clamp_read_color);
-    append(provoking_vertex);
-    append(point_fade_threshold_size);
-    append(point_size);
-    append(point_sprite_coord_origin);
-    append(cull_face_mode);
+    append(state.is_color_logic_op_enabled);
+    append(state.is_cull_face_enabled);
+    append(state.is_depth_clamp_enabled);
+    append(state.is_depth_test_enabled);
+    append(state.is_framebuffer_srgb_enabled);
+    append(state.is_line_smooth_enabled);
+    append(state.is_multisample_enabled);
+    append(state.is_polygon_offset_fill_enabled);
+    append(state.is_polygon_offset_line_enabled);
+    append(state.is_polygon_offset_point_enabled);
+    append(state.is_polygon_smooth_enabled);
+    append(state.is_primitive_restart_enabled);
+    append(state.is_program_point_size_enabled);
+    append(state.is_sample_alpha_to_coverage_enabled);
+    append(state.is_sample_alpha_to_one_enabled);
+    append(state.is_sample_coverage_enabled);
+    append(state.is_sample_coverage_invert_enabled);
+    append(state.is_sample_mask_enabled);
+    append(state.is_scissor_test_enabled);
+    append(state.is_stencil_test_enabled);
+    append(state.is_texture_cube_map_seamless_enabled);
+    append(state.primitive_restart_index);
+    append(state.clamp_read_color);
+    append(state.provoking_vertex);
+    append(state.point_fade_threshold_size);
+    append(state.point_size);
+    append(state.point_sprite_coord_origin);
+    append(state.cull_face_mode);
     append(front_face);
-    append(polygon_offset_factor);
-    append(polygon_offset_units);
-    append(sample_coverage_value);
-    append(sample_mask);
-    append(stencil_function_back);
-    append(stencil_function_front);
-    append(stencil_op_fail_back);
-    append(stencil_op_fail_front);
-    append(stencil_op_pass_depth_fail_back);
-    append(stencil_op_pass_depth_fail_front);
-    append(stencil_op_pass_depth_pass_back);
-    append(stencil_op_pass_depth_pass_front);
-    append(blend_equation_alpha);
-    append(blend_equation_rgb);
-    append(blend_func_dst_alpha);
-    append(blend_func_dst_rgb);
-    append(blend_func_src_alpha);
-    append(blend_func_src_rgb);
-    append(depth_function);
-    append(logic_op_mode);
-    append(color_writemask_for_draw_buffers);
-    append(depth_writemask);
-    append(polygon_mode);
-    append(depth_range[0]); append(depth_range[1]);
-    append(user_clip_planes_enabled.size());
-    for (bool enabled : user_clip_planes_enabled) append(enabled);
-    append(program_reference_payload.id);
-    append(program_reference_payload.object_creation_time.time_since_epoch().count());
-    append(program_reference_payload.time_marker.time_since_epoch().count());
+    append(state.polygon_offset_factor);
+    append(state.polygon_offset_units);
+    append(state.sample_coverage_value);
+    append(state.sample_mask);
+    append(state.stencil_function_back);
+    append(state.stencil_function_front);
+    append(state.stencil_op_fail_back);
+    append(state.stencil_op_fail_front);
+    append(state.stencil_op_pass_depth_fail_back);
+    append(state.stencil_op_pass_depth_fail_front);
+    append(state.stencil_op_pass_depth_pass_back);
+    append(state.stencil_op_pass_depth_pass_front);
+    append(state.blend_equation_alpha);
+    append(state.blend_equation_rgb);
+    append(state.blend_func_dst_alpha);
+    append(state.blend_func_dst_rgb);
+    append(state.blend_func_src_alpha);
+    append(state.blend_func_src_rgb);
+    append(state.depth_function);
+    append(state.logic_op_mode);
+    append(state.color_writemask_for_draw_buffers);
+    append(state.depth_writemask);
+    append(state.polygon_mode);
+    append(state.depth_range[0]); append(state.depth_range[1]);
+    append(state.user_clip_planes_enabled.size());
+    for (bool enabled : state.user_clip_planes_enabled) append(enabled);
+    append(bindings.program_payload.id);
+    append(bindings.program_payload.object_creation_time.time_since_epoch().count());
+    append(bindings.program_payload.time_marker.time_since_epoch().count());
     size_t constant_index = 0;
-    for (const auto& attribute : vao->vertex_attribute_arrays) {
+    for (const auto& attribute : vao.vertex_attribute_arrays) {
         append(attribute.enabled);
-        const auto type = vertex_constant_types.at(constant_index++);
+        const auto type = state.vertex_constant_types.at(constant_index++);
         if (!attribute.enabled) { append(type); continue; }
         append(attribute.type); append(attribute.size); append(attribute.normalized);
         append(attribute.integer); append(attribute.stride);
     }
-    return key;
+    key.resize(used);
 }
 
 OpenGL::VKGFXPipelineManager::GFXPipelineProps::GFXPipelineProps(IBackend*                                      in_backend_ptr,
@@ -895,9 +904,9 @@ OpenGL::GFXPipelineID OpenGL::VKGFXPipelineManager::get_pipeline_id(const OpenGL
     FUN_ENTRY(DEBUG_DEPTH);
     
     OpenGL::PerfScope profile("pipeline_lookup");
-    const auto            gl_state      = GLState          (in_context_state_ptr,
-                                                            in_context_state_binding_refs_ptr);
-    const auto            gl_state_hash = gl_state.get_key(m_frontend_ptr->get_vao_manager_ptr());
+    const auto* vao = in_context_state_binding_refs_ptr->vao_state;
+    static thread_local std::string gl_state_hash;
+    build_state_key(*in_context_state_ptr, *in_context_state_binding_refs_ptr, *vao, gl_state_hash);
     OpenGL::GFXPipelineID result        = UINT32_MAX;
     const auto            rp_hash       = reinterpret_cast<uintptr_t>(in_rp_ptr);
 

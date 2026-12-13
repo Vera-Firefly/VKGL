@@ -176,5 +176,16 @@ inline void convert_vertex_depth(std::string& source)
                                 "void vkgl_vertex_main()");
     source += "\nvoid main() { vkgl_vertex_main(); gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5; }\n";
 }
+
+// Preserve GL clip coordinates between emissions, including vertices reused by the shader.
+inline void convert_geometry_depth(std::string& source)
+{
+    const auto version_end = source.find('\n', source.find("#version"));
+    const size_t insertion = version_end == std::string::npos ? 0 : version_end + 1;
+    source.insert(insertion,
+        "#define EmitVertex() do { vec4 vkgl_emit_position = gl_Position; "
+        "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5; "
+        "EmitVertex(); gl_Position = vkgl_emit_position; } while (false)\n");
+}
 }}
 #endif

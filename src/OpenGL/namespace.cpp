@@ -39,6 +39,7 @@ void OpenGL::Namespace::allocate(const uint32_t& in_n_ids,
         {
             out_ids_ptr[n_allocated_ids] = m_available_ids.back();
 
+            m_available_id_set.erase(m_available_ids.back());
             m_available_ids.pop_back();
             n_allocated_ids++;
         }
@@ -63,10 +64,8 @@ void OpenGL::Namespace::release(const uint32_t& in_n_ids,
                   n_id < in_n_ids;
                 ++n_id)
     {
-        vkgl_assert(std::find(m_available_ids.begin(),
-                              m_available_ids.end(),
-                              in_ids_ptr[n_id]) == m_available_ids.end() );
-
-        m_available_ids.push_back(in_ids_ptr[n_id]);
+        const auto inserted = m_available_id_set.insert(in_ids_ptr[n_id]).second;
+        vkgl_assert(inserted);
+        if (inserted) m_available_ids.push_back(in_ids_ptr[n_id]);
     }
 }

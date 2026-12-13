@@ -120,12 +120,12 @@ namespace OpenGL
                        const OpenGL::IContextObjectManagers* in_frontend_ptr);
 
         void compile_shader(ShaderData*  in_shader_data_ptr);
-        void compile_shader(ShaderData* in_shader_data_ptr, bool require_intermediate);
+        void compile_shader(ShaderData* in_shader_data_ptr, bool require_intermediate, bool convert_vertex_depth = true);
         std::string shader_cache_key(const char* category) const;
         void link_program  (ProgramData* in_program_data_ptr);
 
         void patch_glsl_code            (const ShaderData* in_shader_data_ptr,
-                                         std::string&      inout_glsl_code) const;
+                                          std::string&      inout_glsl_code, bool convert_vertex_depth = true) const;
         void restore_glsl_symbol_names(std::string&      inout_glsl_code) const;
         void remove_unused_symbols(glslang::TIntermediate& in_intermediate) const;
 

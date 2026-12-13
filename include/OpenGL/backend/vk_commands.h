@@ -13,6 +13,7 @@
 
 namespace OpenGL
 {
+    class DepthMipmapDraw;
     enum class CommandType
     {
         ACQUIRE_SWAPCHAIN_IMAGE,
@@ -1162,6 +1163,7 @@ namespace OpenGL
     struct GenerateMipmapCommand : public CommandBase
     {
         VKImageReferenceUniquePtr image;
+        std::shared_ptr<DepthMipmapDraw> depth_draw;
         uint32_t base = 0, last = 0;
         bool linear = false;
         OpenGL::GLTextureReferenceUniquePtr texture_reference_ptr;

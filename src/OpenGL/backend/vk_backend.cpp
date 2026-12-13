@@ -18,6 +18,7 @@
 #include "OpenGL/converters.h"
 #include "OpenGL/backend/thread_pool.h"
 #include "OpenGL/backend/vk_backend.h"
+#include "OpenGL/backend/vk_depth_mipmap.h"
 #include "OpenGL/backend/vk_framebuffer_manager.h"
 #include "OpenGL/backend/vk_gfx_pipeline_manager.h"
 #include "OpenGL/backend/vk_renderpass_manager.h"
@@ -86,6 +87,7 @@ OpenGL::VKBackend::~VKBackend()
     m_framebuffer_manager_ptr.reset ();
     m_gfx_pipeline_manager_ptr.reset();
     m_image_manager_ptr.reset       ();
+    m_depth_mipmap_pipelines.clear();
     m_mem_allocator_ptr.reset       ();
     m_renderpass_manager_ptr.reset  ();
     m_swapchain_manager_ptr.reset   ();
@@ -491,7 +493,7 @@ void OpenGL::VKBackend::draw_arrays(const OpenGL::DrawCallMode& in_mode,
      *    actual refs.
      **/
     auto state_manager_ptr   = m_frontend_ptr->get_state_manager_ptr();
-    auto state_reference_ptr = state_manager_ptr->acquire_current_latest_snapshot_reference();
+    auto state_reference_ptr = state_manager_ptr->acquire_draw_snapshot_reference();
 
     vkgl_assert(state_reference_ptr != nullptr);
 
@@ -542,7 +544,7 @@ void OpenGL::VKBackend::draw_elements(const OpenGL::DrawCallMode&      in_mode,
      *    actual refs.
      **/
     auto state_manager_ptr   = m_frontend_ptr->get_state_manager_ptr                       ();
-    auto state_reference_ptr = state_manager_ptr->acquire_current_latest_snapshot_reference();
+    auto state_reference_ptr = state_manager_ptr->acquire_draw_snapshot_reference();
 
     vkgl_assert(state_reference_ptr != nullptr);
 
@@ -1276,7 +1278,7 @@ void OpenGL::VKBackend::multi_draw_elements_base_vertex(DrawCallMode mode, const
         if (counts[i] > 0) ranges.push_back({counts[i], static_cast<uint32_t>(reinterpret_cast<uintptr_t>(indices[i])), vertices ? vertices[i] : 0});
     if (ranges.empty()) return;
     auto manager = m_frontend_ptr->get_state_manager_ptr();
-    auto state = manager->acquire_current_latest_snapshot_reference();
+    auto state = manager->acquire_draw_snapshot_reference();
     auto bindings = VKUtils::create_gl_context_state_binding_references(m_frontend_ptr, state.get());
     const auto& program = bindings->program_payload;
     SPIRVBlobID spirv = UINT_MAX;
@@ -2081,25 +2083,37 @@ void OpenGL::VKBackend::generate_mipmap(const GLuint&              in_id)
     const auto format = vk_image->get_create_info_ptr()->get_format();
     const auto features = m_device_ptr->get_physical_device_format_properties(format).optimal_tiling_capabilities;
     const auto aspects = vk_image->get_subresource_range().aspect_mask;
-    if (aspects != Anvil::ImageAspectFlagBits::COLOR_BIT ||
+    const bool depth_draw = (aspects & Anvil::ImageAspectFlagBits::DEPTH_BIT) != 0 &&
+        ((features & Anvil::FormatFeatureFlagBits::BLIT_SRC_BIT) == 0 || (features & Anvil::FormatFeatureFlagBits::BLIT_DST_BIT) == 0);
+    if ((aspects & (Anvil::ImageAspectFlagBits::COLOR_BIT | Anvil::ImageAspectFlagBits::DEPTH_BIT)) == 0 ||
         vk_image->get_create_info_ptr()->get_sample_count() != Anvil::SampleCountFlagBits::_1_BIT ||
-        (features & Anvil::FormatFeatureFlagBits::BLIT_SRC_BIT) == 0 ||
-        (features & Anvil::FormatFeatureFlagBits::BLIT_DST_BIT) == 0) {
+        (!depth_draw && ((features & Anvil::FormatFeatureFlagBits::BLIT_SRC_BIT) == 0 ||
+                        (features & Anvil::FormatFeatureFlagBits::BLIT_DST_BIT) == 0))) {
         errors->set_error(ErrorCode::Invalid_Operation); return;
     }
     uint32_t last = base;
     for (auto size = std::max(mip.width, mip.height); size > 1 && last < uint32_t(max_level); size >>= 1) ++last;
     if (last >= vk_image->get_n_mipmaps()) { errors->set_error(ErrorCode::Invalid_Operation); return; }
     if (last == base) return;
+    std::shared_ptr<DepthMipmapDraw> depth_mipmap;
+    if (depth_draw) {
+        auto& pipeline = m_depth_mipmap_pipelines[format];
+        if (!pipeline) pipeline = DepthMipmapPipeline::create(m_device_ptr.get(), static_cast<VkFormat>(format));
+        if (!pipeline) { errors->set_error(ErrorCode::Out_Of_Memory); return; }
+        depth_mipmap = m_image_manager_ptr->get_depth_mipmap(image.get(), pipeline, base, last);
+        if (!depth_mipmap) { errors->set_error(ErrorCode::Out_Of_Memory); return; }
+    }
     for (uint32_t level = base + 1; level <= last; ++level)
         textures->set_texture_mip_properties(in_id, level, mip.internal_format,
             std::max(1u, mip.width >> (level - base)), std::max(1u, mip.height >> (level - base)),
             mip.depth, 0, mip.samples, mip.fixed_sample_locations);
     auto command = new GenerateMipmapCommand(textures->acquire_current_latest_snapshot_reference(in_id));
     command->image = std::move(image);
+    command->depth_draw = std::move(depth_mipmap);
     command->base = base; command->last = last;
     const auto format_type = Anvil::Formats::get_format_type(format);
-    command->linear = format_type != Anvil::FormatType::SINT && format_type != Anvil::FormatType::UINT &&
+    command->linear = aspects == Anvil::ImageAspectFlagBits::COLOR_BIT &&
+        format_type != Anvil::FormatType::SINT && format_type != Anvil::FormatType::UINT &&
         (features & Anvil::FormatFeatureFlagBits::SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
     m_scheduler_ptr->submit(CommandBaseUniquePtr(command, std::default_delete<CommandBase>()));
 }
@@ -2293,7 +2307,7 @@ bool OpenGL::VKBackend::update_texture_reference_for_uniform_resources(const Ope
     
     const auto* resources = m_spirv_manager_ptr->get_uniform_resources(in_spirv_id);
     vkgl_assert(resources->empty() || frontend_context_state_ptr != nullptr);
-    const bool captured = bindings->capture_uniform_resources(*resources, [this, frontend_context_state_ptr, bindings](TextureUnit texture_unit, uint32_t binding, TextureTarget target) -> GLTextureReferenceUniquePtr {
+    const bool captured = bindings->capture_uniform_resources(*resources, [this, frontend_context_state_ptr, bindings](TextureUnit texture_unit, uint32_t binding, TextureTarget target) -> std::shared_ptr<GLTextureReference> {
         if (texture_unit >= frontend_context_state_ptr->texture_image_units.size()) {
             fprintf(stderr, "VKGL invalid sampler unit=%u binding=%u program=%u\n", texture_unit, binding, frontend_context_state_ptr->program_proxy_reference_ptr->get_payload().id);
             m_frontend_ptr->get_state_manager_ptr()->set_error(OpenGL::ErrorCode::Invalid_Operation);
@@ -2315,17 +2329,24 @@ bool OpenGL::VKBackend::update_texture_reference_for_uniform_resources(const Ope
             default: return nullptr;
         }
         if (texture_id == 0) return nullptr;
-        bindings->sampled_samplers.push_back(m_frontend_ptr->get_texture_manager_ptr()->capture_sampler(texture_unit));
-        return m_frontend_ptr->get_texture_manager_ptr()->acquire_current_latest_snapshot_reference(texture_id);
+        auto* textures = m_frontend_ptr->get_texture_manager_ptr();
+        auto sampler = textures->capture_sampler(texture_unit);
+        if (sampler) {
+            bindings->sampled_samplers.resize(bindings->sampled_textures.size() + 1);
+            bindings->sampled_samplers.back() = std::move(sampler);
+        }
+        return textures->acquire_shared_latest_snapshot_reference(texture_id);
     });
     if (!captured) return false;
-    bindings->texel_buffer_references.resize(bindings->sampled_textures.size());
-    bindings->texel_buffer_formats.resize(bindings->sampled_textures.size(), InternalFormat::Unknown);
     for (size_t r = 0; r < resources->size(); ++r) {
         const auto& resource = resources->at(r);
         if (resource.binding == UINT32_MAX || !resource.is_sampler) continue;
         for (size_t i = 0; i < resource.samplers.size(); ++i) {
             if (resource.samplers[i].target != TextureTarget::Texture_Buffer) continue;
+            if (bindings->texel_buffer_references.empty()) {
+                bindings->texel_buffer_references.resize(bindings->sampled_textures.size());
+                bindings->texel_buffer_formats.resize(bindings->sampled_textures.size(), InternalFormat::Unknown);
+            }
             const auto slot = bindings->uniform_resource_ranges[r].offset + i;
             const auto& texture = bindings->sampled_textures[slot]->get_payload();
             const GLBufferReference* buffer = nullptr;
@@ -2335,7 +2356,6 @@ bool OpenGL::VKBackend::update_texture_reference_for_uniform_resources(const Ope
             bindings->texel_buffer_references[slot] = m_frontend_ptr->get_buffer_manager_ptr()->acquire_current_latest_snapshot_reference(buffer->get_payload().id);
         }
     }
-    bindings->uniform_buffer_references.resize(bindings->uniform_snapshots.size());
     const auto& program = bindings->program_payload;
     const AttributeLocationBindingMap* attributes = nullptr;
     const FragDataLocationMap* fragments = nullptr;
@@ -2348,6 +2368,8 @@ bool OpenGL::VKBackend::update_texture_reference_for_uniform_resources(const Ope
         for (size_t i = 0; i < resource.buffer_blocks.size(); ++i) {
             const auto& block = resource.buffer_blocks[i];
             if (block.is_default_uniform_buffer) continue;
+            if (bindings->uniform_buffer_references.empty())
+                bindings->uniform_buffer_references.resize(bindings->uniform_snapshots.size());
             uint32_t index = 0;
             if (block_bindings) {
                 auto mapping = block_bindings->find(block.uniform_block_index);
@@ -2359,7 +2381,7 @@ bool OpenGL::VKBackend::update_texture_reference_for_uniform_resources(const Ope
                 return false;
             }
             const auto& source = binding->second;
-            auto reference = m_frontend_ptr->get_buffer_manager_ptr()->acquire_current_latest_snapshot_reference(source.reference_ptr->get_payload().id);
+            auto reference = source.reference_ptr->clone();
             const auto size = m_frontend_ptr->get_buffer_manager_ptr()->get_buffer_size(reference->get_payload().id, &reference->get_payload().time_marker);
             const size_t offset = source.start_offset == SIZE_MAX ? 0 : source.start_offset;
             if (offset > size || block.data_size > size - offset || (source.size != SIZE_MAX && block.data_size > source.size)) {

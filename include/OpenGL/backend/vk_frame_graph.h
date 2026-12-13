@@ -27,6 +27,7 @@ namespace OpenGL
         void execute (const bool&                       in_block_until_finished,
                       VKGL::Fence*                      in_opt_fence_ptr);
         void retire_present(VKGL::Fence* target);
+        void reclaim_completed(size_t max_objects = 8);
 
         void on_image_deleted      (Anvil::Image*  in_image_ptr);
         void on_swapchain_recreated();
@@ -238,6 +239,13 @@ namespace OpenGL
             std::vector<OpenGL::IVKFrameGraphNode*> graph_node_ptrs;
             std::vector<OpenGL::NodeIOUniquePtr>    input_ptrs;
             std::vector<OpenGL::NodeIOUniquePtr>    output_ptrs;
+            struct IOIndex {
+                std::unordered_map<const void*, OpenGL::NodeIO*> buffers;
+                std::unordered_map<const void*, OpenGL::NodeIO*> images;
+                OpenGL::NodeIO* swapchain = nullptr;
+            };
+            IOIndex input_index;
+            IOIndex output_index;
             // Shared ordering for render-pass attachment IDs and framebuffer views.
             std::vector<const OpenGL::NodeIO*> renderpass_attachments;
 
@@ -517,6 +525,7 @@ namespace OpenGL
         //< along with all nodes that contributed to the submission. Once the fence is set, it is safe
         //< to release all objects.
         std::deque<ActiveSubmission> m_active_submissions;
+        std::deque<ActiveSubmission> m_completed_submissions;
 
         struct DescriptorPoolChunk {
             std::shared_ptr<Anvil::DescriptorPool> pool;
@@ -525,7 +534,11 @@ namespace OpenGL
         };
         std::map<std::vector<uint64_t>, std::vector<DescriptorPoolChunk>> m_descriptor_pool_chunks;
         struct DescriptorGroupCache {
-            std::vector<std::shared_ptr<Anvil::DescriptorSetGroup>> groups;
+            struct Entry {
+                std::shared_ptr<Anvil::DescriptorSetGroup> group;
+                uint64_t last_used = 0;
+            };
+            std::vector<Entry> groups;
             size_t next = 0;
         };
         std::map<std::vector<uintptr_t>, DescriptorGroupCache> m_descriptor_set_groups;

@@ -20,6 +20,7 @@ namespace OpenGL
        ~GLStateManager();
 
        GLContextStateReferenceUniquePtr acquire_current_latest_snapshot_reference();
+       GLContextStateReferenceUniquePtr acquire_draw_snapshot_reference();
 
        OpenGL::ErrorCode   get_error                    (const bool&                           in_reset_error_code = true);
        void                get_parameter                (const OpenGL::ContextProperty&        in_pname,

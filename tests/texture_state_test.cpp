@@ -174,6 +174,42 @@ int main() {
             assert(state.get_error() == OpenGL::ErrorCode::Invalid_Value);
             assert(state.get_state()->texture_image_units.at(47).binding_2d == 147);
         }
+        GLuint buffer = 0;
+        managers.buffers->generate_ids(1, &buffer);
+        assert(managers.buffers->mark_id_as_alive(buffer));
+        assert(managers.buffers->set_buffer_store_size(buffer, 64));
+        state.set_bound_buffer_object(OpenGL::BufferTarget::Array_Buffer,
+            managers.buffers->acquire_always_latest_snapshot_reference(buffer));
+        state.set_bound_buffer_object(OpenGL::BufferTarget::Pixel_Pack_Buffer,
+            managers.buffers->acquire_always_latest_snapshot_reference(buffer));
+        state.set_bound_buffer_object(OpenGL::BufferTarget::Uniform_Buffer, 0,
+            managers.buffers->acquire_always_latest_snapshot_reference(buffer), 16, 32);
+        auto draw = state.acquire_draw_snapshot_reference();
+        auto full = state.acquire_current_latest_snapshot_reference();
+        const auto* draw_state = state.get_state(draw->get_payload().time_marker);
+        const auto* full_state = state.get_state(full->get_payload().time_marker);
+        assert(draw_state->draw_framebuffer_proxy_reference_ptr);
+        assert(draw_state->vao_proxy_reference_ptr);
+        assert(!draw_state->read_framebuffer_proxy_reference_ptr && !draw_state->renderbuffer_proxy_reference_ptr);
+        for (const auto& binding : draw_state->nonindexed_buffer_proxy_binding_ptrs) assert(!binding);
+        assert(full_state->read_framebuffer_proxy_reference_ptr && full_state->renderbuffer_proxy_reference_ptr);
+        const auto& pack = full_state->nonindexed_buffer_proxy_binding_ptrs[static_cast<size_t>(OpenGL::BufferTarget::Pixel_Pack_Buffer)];
+        assert(pack && pack->get_payload().id == buffer);
+        const auto& uniform = draw_state->indexed_buffer_proxy_binding_ptrs.at(
+            OpenGL::IndexedBufferTarget(OpenGL::BufferTarget::Uniform_Buffer, 0));
+        assert(uniform.start_offset == 16 && uniform.size == 32);
+        const auto& old = uniform.reference_ptr->get_payload();
+        assert(managers.buffers->get_buffer_size(old.id, &old.time_marker) == 64);
+        assert(managers.buffers->set_buffer_store_size(buffer, 128));
+        auto next_draw = state.acquire_draw_snapshot_reference();
+        const auto* next_state = state.get_state(next_draw->get_payload().time_marker);
+        const auto& updated = next_state->indexed_buffer_proxy_binding_ptrs.at(
+            OpenGL::IndexedBufferTarget(OpenGL::BufferTarget::Uniform_Buffer, 0)).reference_ptr->get_payload();
+        assert(updated.time_marker != old.time_marker);
+        assert(managers.buffers->get_buffer_size(updated.id, &updated.time_marker) == 128);
+        assert(managers.buffers->get_buffer_size(old.id, &old.time_marker) == 64);
+        assert(managers.buffers->get_buffer_size(pack->get_payload().id, &pack->get_payload().time_marker) == 64);
+        managers.buffers->delete_ids(1, &buffer);
     }
     {
         const auto format = OpenGL::Utils::get_internal_format_for_gl_enum(GL_RGB16);
@@ -352,13 +388,15 @@ int main() {
             targets.push_back(target);
             units.push_back(unit);
             bindings.push_back(binding);
-            return reference();
+            return textures->acquire_shared_latest_snapshot_reference(id);
         };
         assert(draw.capture_uniform_resources(resources, capture));
         assert((targets == std::vector<OpenGL::TextureTarget>{OpenGL::TextureTarget::_2D, OpenGL::TextureTarget::_2D, OpenGL::TextureTarget::Cube_Map}));
         assert((units == std::vector<uint32_t>{3, 1, 2}));
         assert((bindings == std::vector<uint32_t>{5, 5, 8}));
         assert(draw.sampled_textures.size() == 3 && draw.uniform_snapshots.size() == 3);
+        assert(draw.sampled_textures[0] == draw.sampled_textures[1]);
+        assert(draw.sampled_textures[0] == draw.sampled_textures[2]);
         const size_t offsets[] = {0, 0, 0, 2, 2, 3, 3};
         const size_t counts[] = {2, 2, 0, 1, 1, 0, 0};
         for (size_t i = 0; i < resources.size(); ++i) {

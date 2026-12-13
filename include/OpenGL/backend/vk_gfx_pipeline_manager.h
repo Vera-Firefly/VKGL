@@ -122,7 +122,6 @@ namespace OpenGL
             GLState(const OpenGL::ContextState*                    in_context_state_ptr,
                     const OpenGL::GLContextStateBindingReferences* in_context_state_binding_refs_ptr);
 
-            std::string get_key(const OpenGL::GLVAOManager* vao_manager) const;
 
         } GLState;
 
@@ -171,6 +170,10 @@ namespace OpenGL
         typedef std::unique_ptr<GFXPipelineProps> GFXPipelinePropsUniquePtr;
 
         /* Private functions */
+        static void build_state_key(const ContextState& state,
+                                    const GLContextStateBindingReferences& bindings,
+                                    const VertexArrayObjectState& vao,
+                                    std::string& key);
         VKGFXPipelineManager(IBackend*                     in_backend_ptr,
                              const IContextObjectManagers* in_frontend_ptr);
 

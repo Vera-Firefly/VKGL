@@ -78,6 +78,29 @@ Anvil::Format OpenGL::VKFormatManager::get_best_fit_anvil_format(const OpenGL::I
     	in_internal_format = OpenGL::GLFormats::choose_sized_internal_format_for_base_internal_format(in_internal_format);
     }
 
+    uint32_t depth_bits = 0;
+    switch (in_internal_format) {
+        case InternalFormat::Depth_Component16: depth_bits = 16; break;
+        case InternalFormat::Depth_Component24: depth_bits = 24; break;
+        case InternalFormat::Depth_Component32:
+        case InternalFormat::Depth_Component32_Float: depth_bits = 32; break;
+        default: break;
+    }
+    if (depth_bits) {
+        const Anvil::Format formats[] = {Anvil::Format::D16_UNORM,
+            Anvil::Format::X8_D24_UNORM_PACK32, Anvil::Format::D32_SFLOAT};
+        const uint32_t bits[] = {16, 24, 32};
+        const auto blit = Anvil::FormatFeatureFlagBits::BLIT_SRC_BIT | Anvil::FormatFeatureFlagBits::BLIT_DST_BIT;
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            const auto required = pass == 0 ? in_format_features | blit : in_format_features;
+            for (unsigned i = 0; i < 3; ++i) {
+                if (bits[i] < depth_bits) continue;
+                const auto features = m_device_ptr->get_physical_device_format_properties(formats[i]).optimal_tiling_capabilities;
+                if ((features & required) == required) return formats[i];
+            }
+        }
+    }
+
     {
         /* Check if the query has not been issued in the past first. */
         auto map_iterator(m_gl_to_vk_format_map.find(GLToVKFormatMapKey(in_internal_format,

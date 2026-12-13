@@ -37,6 +37,9 @@ namespace OpenGL
 
             ~Draw();
 
+            // The source draw belongs to the same submission and owns the sampled image references.
+            bool reuse_descriptors(const Draw& source);
+
         private:
             /* IVKFrameGraphNode */
             void do_cpu_prepass(IVKFrameGraphNodeCallback*);
@@ -136,6 +139,8 @@ namespace OpenGL
             OpenGL::GLContextStateReferenceUniquePtr         m_frontend_context_state_reference_ptr;
             VKFrameGraphNodeInfoUniquePtr                    m_info_ptr;
             std::shared_ptr<Anvil::DescriptorSetGroup>        m_descriptor_set_group_ptr;
+            bool m_dynamic_uniform = false;
+            uint32_t m_uniform_offset = 0;
             const DrawType                                   m_type;
             bool                                             m_resources_valid = false;
             std::vector<DrawGeometry::IndexedRange> m_ranges;
@@ -146,7 +151,8 @@ namespace OpenGL
             std::vector<OpenGL::VKImageReferenceUniquePtr> m_backend_image_reference_ptrs;
             std::vector<std::shared_ptr<Anvil::Sampler>> m_samplers;
             std::vector<Anvil::BufferViewUniquePtr> m_texel_buffer_views;
-            std::vector<Anvil::DescriptorSet*> 					m_descriptor_set_ptrs;
+            Anvil::DescriptorSet* m_descriptor_set = nullptr;
+            const PostLinkData* m_post_link_data = nullptr;
 
             struct Args
             {

@@ -6,6 +6,7 @@
 #define VKGL_NAMESPACE_H
 
 #include "OpenGL/types.h"
+#include <unordered_set>
 
 
 namespace OpenGL
@@ -30,6 +31,7 @@ namespace OpenGL
     private:
         /* Private variables */
         std::vector<GLuint> m_available_ids;
+        std::unordered_set<GLuint> m_available_id_set;
 
         GLuint       m_n_allocated_ids;
         const GLuint m_start_id;

@@ -207,23 +207,28 @@ namespace OpenGL
         ObjectReferenceUniquePtrType acquire_current_latest_snapshot_reference(const GLuint& in_id)
         {
             /* NOTE: Must only be called from rendering context's thread */
-            ObjectReferenceUniquePtrType result_ptr(nullptr);
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const auto object = m_object_ptrs.find(in_id);
+            vkgl_assert(object != m_object_ptrs.end());
+            if (object == m_object_ptrs.end())
+                return ObjectReferenceUniquePtrType(nullptr, std::default_delete<ObjectReferenceType>());
 
-            auto object_ptr = get_general_object_props_ptr(in_id);
-            if (object_ptr != nullptr)
-            {
-                object_ptr->initialize_snapshot();
-                result_ptr = acquire_reference(in_id,
-                                               object_ptr->snapshot_manager_ptr->get_last_modified_time() );
-            }
-            else
-            {
-            	vkgl_assert(object_ptr != nullptr);
-            }
-            
-            vkgl_assert(result_ptr != nullptr);
+            auto& props = *object->second;
+            props.initialize_snapshot();
+            return props.snapshot_manager_ptr->acquire_reference(OpenGL::GLPayload(
+                in_id, props.snapshot_manager_ptr->get_last_modified_time(), props.creation_time));
+        }
 
-            return result_ptr;
+        std::shared_ptr<ObjectReferenceType> acquire_shared_latest_snapshot_reference(const GLuint& id)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const auto object = m_object_ptrs.find(id);
+            vkgl_assert(object != m_object_ptrs.end());
+            if (object == m_object_ptrs.end()) return {};
+            auto& props = *object->second;
+            props.initialize_snapshot();
+            return props.snapshot_manager_ptr->acquire_shared_reference(OpenGL::GLPayload(
+                id, props.snapshot_manager_ptr->get_last_modified_time(), props.creation_time));
         }
 
         virtual ~GLObjectManager()

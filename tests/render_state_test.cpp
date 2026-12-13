@@ -20,6 +20,22 @@ static float read_float(const std::vector<uint8_t>& bytes, size_t offset)
 int main(int argc, char** argv)
 {
     {
+        struct Block { bool is_default_uniform_buffer; };
+        struct Resource { uint32_t binding; bool is_sampler; std::vector<Block> buffer_blocks; };
+        std::vector<Resource> layout{{0, true, {}}, {UINT32_MAX, false, {}}};
+        using OpenGL::UniformData::uses_dynamic_offset;
+        assert(!uses_dynamic_offset(layout));
+        layout.push_back({2, false, {{true}}});
+        assert(uses_dynamic_offset(layout));
+        layout.push_back({3, false, {{false}}});
+        assert(!uses_dynamic_offset(layout));
+        layout.pop_back();
+        layout.back().buffer_blocks.push_back({true});
+        assert(!uses_dynamic_offset(layout));
+        layout.back().buffer_blocks = {{false}};
+        assert(!uses_dynamic_offset(layout));
+    }
+    {
         std::string source = "gl_Vertex gl_VertexID gl_Normal gl_NormalExtra vkgl_custom _vkgl_custom\n"
             "attribute vec4 position; varying vec2 uv; gl_FragData[1] = texture2DLod(tex, uv, 0);\n"
             "shadow2DProj(tex, uv); ftransform (); // gl_Vertex texture2D(x)\n"
@@ -211,6 +227,17 @@ int main(int argc, char** argv)
     if (argc > 1) {
         std::ofstream output(argv[1]);
         output << "#version 450\n" << shader;
+        assert(output.good());
+    }
+    std::string geometry = "#version 460\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices=3) out;\n"
+        "void main() { for (int i=0;i<3;++i) { gl_Position=gl_in[i].gl_Position; "
+        "if(i==0) EmitVertex(); else EmitVertex(); } EndPrimitive(); }";
+    OpenGL::ShaderSource::convert_geometry_depth(geometry);
+    assert(geometry.find("#version 460\n#define EmitVertex()") == 0);
+    assert(geometry.find("gl_Position = vkgl_emit_position") != std::string::npos);
+    if (argc > 2) {
+        std::ofstream output(argv[2]);
+        output << geometry;
         assert(output.good());
     }
     puts("Render state: PASS (uniform layout, clipping, shader entry point, 4096-command batching, attachment/feedback and synchronization boundaries)");

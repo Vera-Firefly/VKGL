@@ -55,6 +55,15 @@ OpenGL::GLContextStateReferenceUniquePtr OpenGL::GLStateManager::acquire_current
     return m_snapshot_manager_ptr->capture_resolved_reference();
 }
 
+OpenGL::GLContextStateReferenceUniquePtr OpenGL::GLStateManager::acquire_draw_snapshot_reference()
+{
+    const auto* state = static_cast<const ContextState*>(m_snapshot_manager_ptr->get_rw_tot_snapshot());
+    std::unique_ptr<void, std::function<void(void*)>> snapshot(
+        new ContextState(*state, true, m_object_managers_ptr, true),
+        [](void* ptr) { delete static_cast<ContextState*>(ptr); });
+    return m_snapshot_manager_ptr->capture_resolved_reference(std::move(snapshot));
+}
+
 std::unique_ptr<void, std::function<void(void*)> > OpenGL::GLStateManager::clone_internal_data_object(const void* in_ptr,
                                                                                                       const bool& in_convert_from_proxy_to_nonproxy)
 {

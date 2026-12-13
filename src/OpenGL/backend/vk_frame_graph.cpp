@@ -26,6 +26,7 @@
 #include "Common/fence.h"
 #include "OpenGL/backend/nodes/vk_acquire_swapchain_image_node.h"
 #include "OpenGL/backend/nodes/vk_image_upload_node.h"
+#include "OpenGL/backend/nodes/vk_draw_node.h"
 #include "OpenGL/backend/vk_framebuffer_manager.h"
 #include "OpenGL/backend/vk_gfx_pipeline_manager.h"
 #include "OpenGL/backend/vk_renderpass_manager.h"
@@ -52,10 +53,12 @@ namespace {
         return result;
     }
 
-    OpenGL::DrawPassBatch::Draw describe_draw(const OpenGL::IVKFrameGraphNode* node) {
+    void describe_draw(const OpenGL::IVKFrameGraphNode* node, OpenGL::DrawPassBatch::Draw& result) {
         using namespace OpenGL;
-        DrawPassBatch::Draw result;
-        if (node->get_type() != FrameGraphNodeType::Draw) return result;
+        result.eligible = false;
+        result.attachments.clear();
+        result.sampled_images.clear();
+        if (node->get_type() != FrameGraphNodeType::Draw) return;
         result.eligible = true;
         const auto info = node->get_info_ptr();
         for (const auto& input : info->inputs) {
@@ -114,7 +117,6 @@ namespace {
             if (!found || output.opt_post_sync_event_ptr || output.opt_post_sync_fence_ptr || output.opt_post_sync_semaphore_ptr)
                 result.eligible = false;
         }
-        return result;
     }
 }
 
@@ -159,14 +161,24 @@ void OpenGL::VKFrameGraph::GroupNode::add_io(const OpenGL::NodeIO& in_io,
     FUN_ENTRY(DEBUG_DEPTH);
     
     auto& ios = in_is_input ? input_ptrs : output_ptrs;
-    for (auto& io : ios) {
-        if (io->type != in_io.type) continue;
-        bool matches = io->type == OpenGL::NodeIOType::Swapchain_Image;
-        if (io->type == OpenGL::NodeIOType::Buffer)
-            matches = io->buffer_reference_ptr->get_payload().buffer_ptr == in_io.buffer_reference_ptr->get_payload().buffer_ptr;
-        if (io->type == OpenGL::NodeIOType::Image)
-            matches = io->image_reference_ptr->get_payload().image_ptr == in_io.image_reference_ptr->get_payload().image_ptr;
-        if (!matches) continue;
+    auto& index = in_is_input ? input_index : output_index;
+    OpenGL::NodeIO** indexed_io = nullptr;
+    switch (in_io.type) {
+        case OpenGL::NodeIOType::Buffer:
+            indexed_io = &index.buffers[in_io.buffer_reference_ptr->get_payload().buffer_ptr];
+            break;
+        case OpenGL::NodeIOType::Image:
+            indexed_io = &index.images[in_io.image_reference_ptr->get_payload().image_ptr];
+            break;
+        case OpenGL::NodeIOType::Swapchain_Image:
+            indexed_io = &index.swapchain;
+            break;
+        default:
+            vkgl_assert_fail();
+            break;
+    }
+    auto* io = indexed_io ? *indexed_io : nullptr;
+    if (io) {
         if (io->type == OpenGL::NodeIOType::Buffer) {
             const auto end = std::max(io->buffer_props.start_offset + io->buffer_props.size,
                                       in_io.buffer_props.start_offset + in_io.buffer_props.size);
@@ -196,10 +208,11 @@ void OpenGL::VKFrameGraph::GroupNode::add_io(const OpenGL::NodeIO& in_io,
             if (other.color_image_layout != Anvil::ImageLayout::UNKNOWN) props.color_image_layout = other.color_image_layout;
             if (other.ds_image_layout != Anvil::ImageLayout::UNKNOWN) props.ds_image_layout = other.ds_image_layout;
         }
-        node_io_ptr_to_group_node_io_ptr_map[&in_io] = io.get();
+        node_io_ptr_to_group_node_io_ptr_map[&in_io] = io;
         return;
     }
     ios.push_back(NodeIOUniquePtr(new NodeIO(in_io), std::default_delete<NodeIO>()));
+    if (indexed_io) *indexed_io = ios.back().get();
     node_io_ptr_to_group_node_io_ptr_map[&in_io] = ios.back().get();
 }
 
@@ -1260,8 +1273,17 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
                                                      std::default_delete<GroupNode>() );
     bool result                 = false;
 
+    DrawPassBatch::Draw group_draw, current_draw;
     for (const auto& current_node_ptr : in_node_ptrs)
     {
+        bool draw_described = false;
+        const auto& describe_current_draw = [&]() -> const DrawPassBatch::Draw& {
+            if (!draw_described) {
+                describe_draw(current_node_ptr.get(), current_draw);
+                draw_described = true;
+            }
+            return current_draw;
+        };
         const auto                        current_node_info_ptr                       = current_node_ptr->get_info_ptr                 ();
         const bool                        current_node_requires_cpu_side_execution    = current_node_ptr->requires_cpu_side_execution  ();
         const bool                        current_node_requires_gpu_side_execution    = current_node_ptr->requires_gpu_side_execution  ();
@@ -1399,8 +1421,7 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
 
             /* Move to a new group node if necessary */
             const bool share_subpass = current_group_node_ptr->uses_single_subpass &&
-                DrawPassBatch::compatible(describe_draw(current_group_node_ptr->graph_node_ptrs.front()),
-                                          describe_draw(current_node_ptr.get()));
+                DrawPassBatch::compatible(group_draw, describe_current_draw());
             const auto need_new_group_node = queue_fam_mismatch || rp_support_mismatch ||
                 (current_group_node_ptr->uses_renderpass && !share_subpass);
 
@@ -1420,9 +1441,12 @@ bool OpenGL::VKFrameGraph::coalesce_to_group_nodes(const std::vector<VKFrameGrap
         }
 
         /* This group node can accomodate the new input node. Put it in and merge input node's IOs.. */
-        if (current_group_node_ptr->graph_node_ptrs.empty())
+        if (current_group_node_ptr->graph_node_ptrs.empty()) {
             current_group_node_ptr->uses_single_subpass = current_group_node_ptr->uses_renderpass &&
-                DrawPassBatch::valid(describe_draw(current_node_ptr.get()));
+                DrawPassBatch::valid(describe_current_draw());
+            if (current_group_node_ptr->uses_single_subpass)
+                std::swap(group_draw, current_draw);
+        }
         current_group_node_ptr->graph_node_ptrs.push_back(current_node_ptr.get() );
 
         for (const auto& current_input : current_node_info_ptr->inputs)
@@ -2082,8 +2106,10 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
                 if (current_submission.fence2_ptr != nullptr)
                 {
                     current_submission.fence2_ptr->signal();
+                    current_submission.fence2_ptr = nullptr;
                 }
 
+                m_completed_submissions.push_back(std::move(current_submission));
                 m_active_submissions.erase(m_active_submissions.begin() + n_submission);
             }
             else
@@ -2092,6 +2118,7 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
             }
         }
     }
+    reclaim_completed(in_block_until_finished || m_completed_submissions.size() > 2 ? SIZE_MAX : 8);
 
     retire_time = Clock::now();
     for (auto it = m_buffer_data.begin(); it != m_buffer_data.end();)
@@ -2208,9 +2235,9 @@ void OpenGL::VKFrameGraph::execute(const bool&  in_block_until_finished,
             passes += group->uses_renderpass;
             for (const auto node : group->graph_node_ptrs) draws += node->get_type() == FrameGraphNodeType::Draw;
         }
-        fprintf(stderr, "[VKGL perf] nodes=%zu groups=%zu submits=%u semaphores=%zu descriptor_pools=%u descriptor_groups=%u retire_ms=%.2f prepass_ms=%.2f graph_ms=%.2f record_ms=%.2f submit_ms=%.2f draws=%zu passes=%zu\n",
+        fprintf(stderr, "[VKGL perf] nodes=%zu groups=%zu submits=%u semaphores=%zu descriptor_pools=%u descriptor_groups=%u retire_ms=%.2f prepass_ms=%.2f graph_ms=%.2f record_ms=%.2f submit_ms=%.2f draws=%zu passes=%zu completed=%zu\n",
             node_ptrs.size(), group_node_ptrs.size(), m_profile_submit_count, sem_ptrs.size(), m_profile_pool_count, m_profile_descriptor_group_count,
-            ms(start_time, retire_time), ms(retire_time, prepass_time), ms(prepass_time, graph_time), ms(graph_time, record_time), ms(record_time, Clock::now()), draws, passes);
+            ms(start_time, retire_time), ms(retire_time, prepass_time), ms(prepass_time, graph_time), ms(graph_time, record_time), ms(record_time, Clock::now()), draws, passes, m_completed_submissions.size());
     }
     // Acquisition may belong to an earlier flush, or outlive this execution if
     // the app has not swapped yet. Release it with the submission that presents
@@ -2268,8 +2295,31 @@ void OpenGL::VKFrameGraph::retire_present(VKGL::Fence* target)
         auto& submission = m_active_submissions.front();
         wait_for_graph_fence(m_backend_ptr->get_device_ptr()->get_device_vk(), submission.fence_ptr->get_fence_ptr());
         auto signal = submission.fence2_ptr;
+        submission.fence2_ptr = nullptr;
+        m_completed_submissions.push_back(std::move(submission));
         m_active_submissions.pop_front();
         if (signal) signal->signal();
+    }
+    reclaim_completed(m_completed_submissions.size() > 2 ? SIZE_MAX : 8);
+}
+
+void OpenGL::VKFrameGraph::reclaim_completed(size_t max_objects)
+{
+    if (m_completed_submissions.empty()) return;
+    PerfScope profile("reclaim_completed");
+    // The scheduler releases completed work between commands; glFinish drains it.
+    while (max_objects && !m_completed_submissions.empty()) {
+        auto& submission = m_completed_submissions.front();
+        if (!submission.node_ptrs_vec.empty()) {
+            submission.node_ptrs_vec.pop_back();
+        } else if (!submission.group_node_ptrs_vec.empty()) {
+            submission.group_node_ptrs_vec.pop_back();
+        } else if (!submission.cmd_buffer_submission_ptr_vec.empty()) {
+            submission.cmd_buffer_submission_ptr_vec.pop_back();
+        } else {
+            m_completed_submissions.pop_front();
+        }
+        --max_objects;
     }
 }
 
@@ -2282,16 +2332,17 @@ std::shared_ptr<Anvil::DescriptorSetGroup> OpenGL::VKFrameGraph::allocate_descri
     for (const auto layout : *layouts) group_key.push_back(reinterpret_cast<uintptr_t>(layout));
     auto& cache = m_descriptor_set_groups[group_key];
     while (cache.next < cache.groups.size()) {
-        auto& group = cache.groups[cache.next++];
-        if (group.use_count() == 1) {
-            group->clear_binding_items();
-            return group;
+        auto& entry = cache.groups[cache.next++];
+        if (entry.group.use_count() == 1) {
+            entry.last_used = m_profile_execution_count;
+            entry.group->clear_binding_items();
+            return entry.group;
         }
     }
     auto retain_group = [this, &cache](Anvil::DescriptorSetGroupUniquePtr group) {
         ++m_profile_descriptor_group_count;
         std::shared_ptr<Anvil::DescriptorSetGroup> result(std::move(group));
-        cache.groups.push_back(result);
+        cache.groups.push_back({result, m_profile_execution_count});
         cache.next = cache.groups.size();
         return result;
     };
@@ -2403,8 +2454,11 @@ bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNod
     for (auto bucket = m_descriptor_set_groups.begin(); bucket != m_descriptor_set_groups.end();) {
         auto& groups = bucket->second.groups;
         bucket->second.next = 0;
-        groups.erase(std::remove_if(groups.begin(), groups.end(), [&idle_groups](const auto& group) {
-            return group.use_count() == 1 && ++idle_groups > 1024;
+        groups.erase(std::remove_if(groups.begin(), groups.end(), [this, &idle_groups](const auto& entry) {
+            if (entry.group.use_count() != 1) return false;
+            ++idle_groups;
+            // Retain recently used sets when the active draw count exceeds the idle reserve.
+            return idle_groups > 16384 || (idle_groups > 1024 && m_profile_execution_count - entry.last_used >= 120);
         }), groups.end());
         if (groups.empty()) bucket = m_descriptor_set_groups.erase(bucket);
         else ++bucket;
@@ -2426,8 +2480,17 @@ bool OpenGL::VKFrameGraph::execute_cpu_prepass(const std::vector<VKFrameGraphNod
         if (chunks.empty()) bucket = m_descriptor_pool_chunks.erase(bucket);
         else ++bucket;
     }
+    // Keep a single leader per consecutive run. All nodes remain alive until its fence signals.
+    const VKNodes::Draw* leader = nullptr;
     for (auto& current_node_ptr : in_node_ptrs)
     {
+        if (current_node_ptr->get_type() == FrameGraphNodeType::Draw) {
+            auto* draw = static_cast<VKNodes::Draw*>(current_node_ptr.get());
+            if (leader && draw->reuse_descriptors(*leader)) continue;
+            leader = draw;
+        } else {
+            leader = nullptr;
+        }
         if (current_node_ptr->requires_cpu_prepass() )
         {
             current_node_ptr->do_cpu_prepass(this);

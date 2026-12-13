@@ -55,7 +55,7 @@ namespace OpenGL
     typedef ReferenceBase<GLPayload>             GLTextureReference;
     typedef ReferenceBase<GLPayload>             GLVAOReference;
 
-    typedef std::unique_ptr<GLProgramReference, std::function<void(GLProgramReference*)> > GLProgramReferenceUniquePtr;
+    typedef GLProgramReference::ReferenceUniquePtr GLProgramReferenceUniquePtr;
 
     typedef struct GLContextStatePayload
     {

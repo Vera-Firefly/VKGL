@@ -7,6 +7,21 @@
 #include <vector>
 
 namespace OpenGL { namespace UniformData {
+// Only a single packed default block needs one dynamic offset. Keep explicit UBOs,
+// arrays and multi-block programs on their original descriptor layout.
+template<class Resources>
+bool uses_dynamic_offset(const Resources& resources)
+{
+    bool found = false;
+    for (const auto& resource : resources) {
+        if (resource.binding == UINT32_MAX || resource.is_sampler) continue;
+        if (found || resource.buffer_blocks.size() != 1 || !resource.buffer_blocks.front().is_default_uniform_buffer)
+            return false;
+        found = true;
+    }
+    return found;
+}
+
 inline std::vector<float> transpose(const float* data, size_t count, size_t columns, size_t rows)
 {
     std::vector<float> result(count * columns * rows);

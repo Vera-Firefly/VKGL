@@ -8,6 +8,7 @@
 #include "Anvil/include/misc/types.h"
 #include "OpenGL/backend/vk_reference.h"
 #include "OpenGL/types.h"
+#include <unordered_map>
 
 namespace OpenGL
 {
@@ -89,7 +90,14 @@ namespace OpenGL
                                         OpenGL::VKBufferReference* in_reference_ptr);
 
         /* Private variables */
-        std::map<BufferMapKey, BufferDataUniquePtr> m_buffers;
+        // Chunk VBOs are looked up by name and generation, never by sorted order.
+        struct BufferMapHash {
+            size_t operator()(const BufferMapKey& key) const noexcept {
+                return std::hash<GLuint>{}(key.first) ^ (std::hash<decltype(key.second.time_since_epoch().count())>{}(
+                    key.second.time_since_epoch().count()) << 1);
+            }
+        };
+        std::unordered_map<BufferMapKey, BufferDataUniquePtr, BufferMapHash> m_buffers;
         mutable std::mutex                          m_mutex;
 
         OpenGL::IBackend* const                     m_backend_ptr;

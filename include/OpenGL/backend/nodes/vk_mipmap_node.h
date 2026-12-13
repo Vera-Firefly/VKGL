@@ -2,6 +2,7 @@
 #define VKGL_VK_MIPMAP_NODE_H
 
 #include "OpenGL/backend/vk_frame_graph_node.h"
+#include "OpenGL/backend/vk_depth_mipmap.h"
 #include "Anvil/include/misc/image_create_info.h"
 #include "Anvil/include/wrappers/command_buffer.h"
 #include "Anvil/include/wrappers/image.h"
@@ -13,24 +14,35 @@ public:
         auto range = m_command->image->get_payload().image_ptr->get_subresource_range();
         range.base_mip_level = m_command->base;
         range.level_count = m_command->last - m_command->base + 1;
+        const auto stages = m_command->depth_draw
+            ? Anvil::PipelineStageFlagBits::FRAGMENT_SHADER_BIT | Anvil::PipelineStageFlagBits::EARLY_FRAGMENT_TESTS_BIT | Anvil::PipelineStageFlagBits::LATE_FRAGMENT_TESTS_BIT
+            : Anvil::PipelineStageFlagBits::TRANSFER_BIT;
+        const auto access = m_command->depth_draw
+            ? Anvil::AccessFlagBits::SHADER_READ_BIT | Anvil::AccessFlagBits::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+            : Anvil::AccessFlagBits::TRANSFER_READ_BIT | Anvil::AccessFlagBits::TRANSFER_WRITE_BIT;
         m_info.inputs.emplace_back(m_command->image.get(), range, range.aspect_mask, Anvil::ImageLayout::GENERAL,
-            Anvil::PipelineStageFlagBits::TRANSFER_BIT,
-            Anvil::AccessFlagBits::TRANSFER_READ_BIT | Anvil::AccessFlagBits::TRANSFER_WRITE_BIT, UINT32_MAX);
+            stages, access, UINT32_MAX);
         m_info.outputs = m_info.inputs;
     }
     void record_commands(Anvil::CommandBufferBase* cmd, const bool& inside, IVKFrameGraphNodeCallback*) const override {
         vkgl_assert(!inside);
+        if (m_command->depth_draw) {
+            m_command->depth_draw->record(cmd->get_command_buffer());
+            return;
+        }
         auto image = m_command->image->get_payload().image_ptr;
         const auto info = image->get_create_info_ptr();
+        const auto aspect = image->has_aspects(Anvil::ImageAspectFlagBits::DEPTH_BIT)
+            ? Anvil::ImageAspectFlagBits::DEPTH_BIT : Anvil::ImageAspectFlagBits::COLOR_BIT;
         for (uint32_t level = m_command->base + 1; level <= m_command->last; ++level) {
             if (level > m_command->base + 1) {
-                Anvil::MemoryBarrier barrier(Anvil::AccessFlagBits::TRANSFER_READ_BIT, Anvil::AccessFlagBits::TRANSFER_WRITE_BIT);
+                Anvil::MemoryBarrier barrier(Anvil::AccessFlagBits::TRANSFER_WRITE_BIT, Anvil::AccessFlagBits::TRANSFER_READ_BIT);
                 cmd->record_pipeline_barrier(Anvil::PipelineStageFlagBits::TRANSFER_BIT, Anvil::PipelineStageFlagBits::TRANSFER_BIT,
                     Anvil::DependencyFlagBits::NONE, 1, &barrier, 0, nullptr, 0, nullptr);
             }
             Anvil::ImageBlit region = {};
-            region.src_subresource = {Anvil::ImageAspectFlagBits::COLOR_BIT, level - 1, 0, 1};
-            region.dst_subresource = {Anvil::ImageAspectFlagBits::COLOR_BIT, level, 0, 1};
+            region.src_subresource = {aspect, level - 1, 0, 1};
+            region.dst_subresource = {aspect, level, 0, 1};
             region.src_offsets[1] = {int32_t(std::max(1u, info->get_base_mip_width() >> (level - 1))),
                 int32_t(std::max(1u, info->get_base_mip_height() >> (level - 1))), 1};
             region.dst_offsets[1] = {int32_t(std::max(1u, info->get_base_mip_width() >> level)),

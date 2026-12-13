@@ -82,4 +82,30 @@ int main() {
         assert(!buffers->has_object(id));
     }
     buffers->set_deletion_callback({});
+    GLuint id = 0;
+    assert(buffers->generate_ids(1, &id));
+    assert(buffers->mark_id_as_alive(id));
+    assert(buffers->set_buffer_store_size(id, 64));
+    auto vertex = buffers->acquire_shared_latest_snapshot_reference(id);
+    auto index = buffers->acquire_shared_latest_snapshot_reference(id);
+    assert(vertex == index);
+    const auto old_marker = vertex->get_payload().time_marker;
+    assert(buffers->set_buffer_store_size(id, 128));
+    auto updated = buffers->acquire_shared_latest_snapshot_reference(id);
+    assert(updated != vertex);
+    assert(buffers->get_buffer_size(id, &old_marker) == 64);
+    assert(buffers->get_buffer_size(id, &updated->get_payload().time_marker) == 128);
+    assert(buffers->delete_ids(1, &id));
+    vertex.reset();
+    index.reset();
+    assert(buffers->has_object(id));
+    std::thread scheduler([&] { updated.reset(); });
+    scheduler.join();
+    assert(!buffers->has_object(id));
+    GLuint reused = 0;
+    assert(buffers->generate_ids(1, &reused) && reused == id);
+    auto replacement = buffers->acquire_shared_latest_snapshot_reference(reused);
+    assert(buffers->get_buffer_size(reused, &replacement->get_payload().time_marker) == 0);
+    assert(buffers->delete_ids(1, &reused));
+    replacement.reset();
 }

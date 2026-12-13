@@ -40,6 +40,7 @@ OpenGL::GLContextStateBindingReferencesUniquePtr OpenGL::VKUtils::create_gl_cont
         const OpenGL::VertexArrayObjectState* vao_state = nullptr;
         const auto& vao_payload = result_ptr->vao_payload;
         vao_manager_ptr->get_vao_state_ptr(vao_payload.id, &vao_payload.time_marker, &vao_state);
+        result_ptr->vao_state = vao_state;
         auto buffer_manager = in_frontend_managers_ptr->get_buffer_manager_ptr();
         result_ptr->vertex_buffer_references.resize(vao_state->vertex_attribute_arrays.size());
         result_ptr->owned_vertex_buffer_references.reserve(vao_state->vertex_attribute_arrays.size());
@@ -55,7 +56,7 @@ OpenGL::GLContextStateBindingReferencesUniquePtr OpenGL::VKUtils::create_gl_cont
                     }
                 }
                 if (reference == nullptr) {
-                    auto captured = buffer_manager->acquire_current_latest_snapshot_reference(buffer_id);
+                    auto captured = buffer_manager->acquire_shared_latest_snapshot_reference(buffer_id);
                     reference = captured.get();
                     result_ptr->owned_vertex_buffer_references.push_back(std::move(captured));
                 }
@@ -63,7 +64,7 @@ OpenGL::GLContextStateBindingReferencesUniquePtr OpenGL::VKUtils::create_gl_cont
             }
         }
         if (vao_state->element_array_buffer_binding_ptr)
-            result_ptr->index_buffer_reference = buffer_manager->acquire_current_latest_snapshot_reference(vao_state->element_array_buffer_binding_ptr->get_payload().id);
+            result_ptr->index_buffer_reference = buffer_manager->acquire_shared_latest_snapshot_reference(vao_state->element_array_buffer_binding_ptr->get_payload().id);
     }
 
 end:

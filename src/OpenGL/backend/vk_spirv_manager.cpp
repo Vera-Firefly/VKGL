@@ -11,6 +11,7 @@
 #include "Anvil/include/wrappers/memory_block.h"
 #include "OpenGL/backend/thread_pool.h"
 #include "OpenGL/backend/vk_spirv_manager.h"
+#include "OpenGL/uniform_data.h"
 #include "OpenGL/backend/vk_buffer_manager.h"
 #include "OpenGL/frontend/gl_limits.h"
 #include "OpenGL/frontend/gl_program_manager.h"
@@ -109,7 +110,7 @@ void OpenGL::VKSPIRVManager::release_frontend_references()
 std::string OpenGL::VKSPIRVManager::shader_cache_key(const char* category) const
 {
     ShaderCache::Writer key;
-    key(std::string("VKGL-shaders-7"));
+    key(std::string("VKGL-shaders-10"));
     key(std::string(category));
     const auto compiler = glslang::GetVersion();
     key(compiler.major); key(compiler.minor); key(compiler.patch);
@@ -122,7 +123,7 @@ void OpenGL::VKSPIRVManager::compile_shader(ShaderData* in_shader_data_ptr)
     compile_shader(in_shader_data_ptr, false);
 }
 
-void OpenGL::VKSPIRVManager::compile_shader(ShaderData* in_shader_data_ptr, bool require_intermediate)
+void OpenGL::VKSPIRVManager::compile_shader(ShaderData* in_shader_data_ptr, bool require_intermediate, bool convert_vertex_depth)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
@@ -160,7 +161,7 @@ void OpenGL::VKSPIRVManager::compile_shader(ShaderData* in_shader_data_ptr, bool
     vkgl_assert(glslang_shader_ptr != nullptr);
 
     patch_glsl_code(in_shader_data_ptr,
-                    glsl_code);
+                    glsl_code, convert_vertex_depth);
     // Vulkan GLSL names the vertex and instance built-ins differently.
     glsl_code = std::regex_replace(glsl_code, OpenGL::ShaderSource::cached_regex("\\bgl_VertexID\\b"), "gl_VertexIndex");
     glsl_code = std::regex_replace(glsl_code, OpenGL::ShaderSource::cached_regex("\\bgl_InstanceID\\b"), "gl_InstanceIndex");
@@ -183,7 +184,7 @@ void OpenGL::VKSPIRVManager::compile_shader(ShaderData* in_shader_data_ptr, bool
     //glslang_shader_ptr->setResourceSetBinding		(resource_set_binding);
 
     in_shader_data_ptr->compilation_status = glslang_shader_ptr->parse(m_glslang_resources_ptr.get(),
-                                                                       450,   /* defaultVersion    */
+                                                                       460,   /* defaultVersion    */
                                                                        ECoreProfile,   /* defaultProfile    */
                                                                        false,
                                                                        false, /* forwardCompatible */
@@ -1060,10 +1061,12 @@ void OpenGL::VKSPIRVManager::link_program(ProgramData* in_program_data_ptr)
 
     // glslang linking mutates shader intermediates. Cached shaders can be reused
     // by several GL programs, so each link needs its own trees and allocator pools.
+    const bool has_geometry = std::any_of(in_program_data_ptr->shader_ptrs.begin(), in_program_data_ptr->shader_ptrs.end(),
+        [](const ShaderData* shader) { return shader->type == ShaderType::Geometry; });
     for (const auto& shader : in_program_data_ptr->shader_ptrs)
     {
         link_shaders.emplace_back(new ShaderData(shader->id, shader->type, shader->glsl));
-        compile_shader(link_shaders.back().get(), true);
+        compile_shader(link_shaders.back().get(), true, !has_geometry);
         if (!link_shaders.back()->compilation_status) {
             in_program_data_ptr->link_log = link_shaders.back()->compilation_log;
             fail_link();
@@ -1214,6 +1217,46 @@ vkgl_printf(">>>>LINK_LOG>>>>\n%s\n>>>>>>>>", in_program_data_ptr->link_log.c_st
             complete_interfaces.stage = stage;
             intermediate->getTreeRoot()->traverse(&complete_interfaces);
         }
+    }
+
+    // GL leaves inputs without a preceding output undefined; Vulkan requires matching interfaces.
+    struct UnmatchedInputs : glslang::TIntermTraverser {
+        std::set<unsigned> outputs;
+        EShLanguage stage = EShLangVertex;
+        bool collect = true;
+        void visitSymbol(glslang::TIntermSymbol* symbol) override {
+            auto& type = symbol->getWritableType();
+            auto& qualifier = type.getQualifier();
+            if (type.isBuiltIn() || type.isStruct()) return;
+            if (!qualifier.hasLocation()) return;
+            const unsigned span = std::max(1, glslang::TIntermediate::computeTypeLocationSize(type, stage));
+            if (collect) {
+                if (qualifier.storage == glslang::EvqVaryingOut)
+                    for (unsigned i = 0; i < span; ++i) outputs.insert(qualifier.layoutLocation + i);
+            } else if (qualifier.storage == glslang::EvqVaryingIn &&
+                       outputs.count(qualifier.layoutLocation) == 0) {
+                qualifier.storage = glslang::EvqGlobal;
+                qualifier.clearInterstageLayout();
+                qualifier.clearInterpolation();
+                qualifier.setNullInit();
+            }
+        }
+    };
+    auto previous = glslang_program_ptr->getIntermediate(EShLangVertex);
+    auto previous_stage = EShLangVertex;
+    for (auto stage : {EShLangGeometry, EShLangFragment}) {
+        auto next = glslang_program_ptr->getIntermediate(stage);
+        if (!next) continue;
+        if (previous) {
+            UnmatchedInputs inputs;
+            inputs.stage = previous_stage;
+            previous->getTreeRoot()->traverse(&inputs);
+            inputs.collect = false;
+            inputs.stage = stage;
+            next->getTreeRoot()->traverse(&inputs);
+        }
+        previous = next;
+        previous_stage = stage;
     }
 
     if (!glslang_program_ptr->buildReflection() )
@@ -1370,7 +1413,7 @@ void OpenGL::VKSPIRVManager::restore_glsl_symbol_names(std::string& inout_glsl_c
 }
 
 void OpenGL::VKSPIRVManager::patch_glsl_code(const ShaderData* in_shader_data_ptr,
-                                             std::string&      inout_glsl_code) const
+                                             std::string&      inout_glsl_code, bool convert_vertex_depth) const
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
@@ -1389,7 +1432,7 @@ void OpenGL::VKSPIRVManager::patch_glsl_code(const ShaderData* in_shader_data_pt
         struct shaderVersion
         {
         	const char * const version =
-        		"#version 450 core" "\n";
+                "#version 460 core" "\n";
         } shaderVersion;
         
         struct shaderExtensions
@@ -1649,13 +1692,15 @@ void OpenGL::VKSPIRVManager::patch_glsl_code(const ShaderData* in_shader_data_pt
         
         /* pre process */
         {
-            if (type == OpenGL::ShaderType::Vertex)
+            if (type == OpenGL::ShaderType::Vertex && convert_vertex_depth)
             {
                 /* convert GL to Vulkan depth range */
                 {
                     OpenGL::ShaderSource::convert_vertex_depth(source);
                 }
             }
+            if (type == OpenGL::ShaderType::Geometry)
+                OpenGL::ShaderSource::convert_geometry_depth(source);
         }
         
         OpenGL::ShaderSource::rewrite_compatibility_identifiers(source,
@@ -1883,7 +1928,8 @@ bool OpenGL::VKSPIRVManager::build_uniform_resources(const SPIRVBlobID&        i
                 		}
                 		else
                 		{
-            		    	descriptor_type = Anvil::DescriptorType::UNIFORM_BUFFER;
+                            descriptor_type = UniformData::uses_dynamic_offset(*uniform_resources_ptr) ?
+                                Anvil::DescriptorType::UNIFORM_BUFFER_DYNAMIC : Anvil::DescriptorType::UNIFORM_BUFFER;
             		    	
             		    	n_elements = current_uniform_resource.buffer_blocks.size();
                 		}

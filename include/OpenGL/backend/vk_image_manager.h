@@ -11,6 +11,8 @@
 
 namespace OpenGL
 {
+    class DepthMipmapDraw;
+    class DepthMipmapPipeline;
     typedef std::unique_ptr<VKImageManager> VKImageManagerUniquePtr;
 
     class VKImageManager : public IVKImageManager
@@ -31,6 +33,8 @@ namespace OpenGL
                                                           OpenGL::TimeMarker        in_texture_marker);
         std::shared_ptr<Anvil::Sampler> get_sampler(const std::shared_ptr<const TextureState>& state);
         Anvil::ImageView* get_sampling_view(const VKImageReference* image, const TextureState& sampler);
+        std::shared_ptr<DepthMipmapDraw> get_depth_mipmap(const VKImageReference* image,
+            std::shared_ptr<DepthMipmapPipeline> pipeline, uint32_t base, uint32_t last);
         bool                               create_object (const GLuint&             in_id,
                                                           const OpenGL::TimeMarker& in_frontend_object_creation_time,
                                                           OpenGL::ObjectType		in_frontend_object_type);
@@ -56,6 +60,7 @@ namespace OpenGL
                 std::make_shared<std::map<std::pair<uint32_t, uint32_t>, Anvil::ImageViewUniquePtr>>();
             std::shared_ptr<Anvil::Sampler> sampler_ptr;
             std::map<bool, Anvil::ImageViewUniquePtr> sampling_views;
+            std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<DepthMipmapDraw>> depth_mipmaps;
             uint32_t reference_count = 0;
 
             ImageProps(std::shared_ptr<Anvil::Image>    in_image_ptr,

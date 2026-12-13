@@ -404,9 +404,10 @@ OpenGL::ContextState::ContextState(IContextObjectManagers* in_frontend_object_ma
 
 OpenGL::ContextState::ContextState(const OpenGL::ContextState&   in_context_state,
                                    const bool&                   in_convert_from_proxy_to_nonproxy,
-                                   const IContextObjectManagers* in_frontend_object_managers_ptr)
+                                   const IContextObjectManagers* in_frontend_object_managers_ptr,
+                                   bool                          draw_state_only)
 {
-    copy_from(in_context_state, in_convert_from_proxy_to_nonproxy, in_frontend_object_managers_ptr);
+    copy_from(in_context_state, in_convert_from_proxy_to_nonproxy, in_frontend_object_managers_ptr, draw_state_only);
 }
 
 OpenGL::ContextState::~ContextState()
@@ -427,7 +428,7 @@ OpenGL::ContextState& OpenGL::ContextState::operator=(const OpenGL::ContextState
 }
 
 OpenGL::ContextState& OpenGL::ContextState::copy_from(const ContextState& in_context_state, bool resolve,
-                                                     const IContextObjectManagers* managers)
+                                                     const IContextObjectManagers* managers, bool draw_state_only)
 {
     if (this == &in_context_state) return *this;
     vertex_constants = in_context_state.vertex_constants;
@@ -440,12 +441,19 @@ OpenGL::ContextState& OpenGL::ContextState::copy_from(const ContextState& in_con
         return resolve ? manager->acquire_current_latest_snapshot_reference(reference->get_payload().id) : reference->clone();
     };
     draw_framebuffer_proxy_reference_ptr = copy_reference(in_context_state.draw_framebuffer_proxy_reference_ptr, managers ? managers->get_framebuffer_manager_ptr() : nullptr);
-    read_framebuffer_proxy_reference_ptr = copy_reference(in_context_state.read_framebuffer_proxy_reference_ptr, managers ? managers->get_framebuffer_manager_ptr() : nullptr);
-    renderbuffer_proxy_reference_ptr = copy_reference(in_context_state.renderbuffer_proxy_reference_ptr, managers ? managers->get_renderbuffer_manager_ptr() : nullptr, true);
+    if (draw_state_only) {
+        read_framebuffer_proxy_reference_ptr.reset();
+        renderbuffer_proxy_reference_ptr.reset();
+    } else {
+        read_framebuffer_proxy_reference_ptr = copy_reference(in_context_state.read_framebuffer_proxy_reference_ptr, managers ? managers->get_framebuffer_manager_ptr() : nullptr);
+        renderbuffer_proxy_reference_ptr = copy_reference(in_context_state.renderbuffer_proxy_reference_ptr, managers ? managers->get_renderbuffer_manager_ptr() : nullptr, true);
+    }
     program_proxy_reference_ptr = copy_reference(in_context_state.program_proxy_reference_ptr, managers ? managers->get_program_manager_ptr() : nullptr);
     vao_proxy_reference_ptr = copy_reference(in_context_state.vao_proxy_reference_ptr, managers ? managers->get_vao_manager_ptr() : nullptr);
-    for (size_t i = 0; i < nonindexed_buffer_proxy_binding_ptrs.size(); ++i)
-        nonindexed_buffer_proxy_binding_ptrs[i] = copy_reference(in_context_state.nonindexed_buffer_proxy_binding_ptrs[i], managers ? managers->get_buffer_manager_ptr() : nullptr, true);
+    for (size_t i = 0; i < nonindexed_buffer_proxy_binding_ptrs.size(); ++i) {
+        if (draw_state_only) nonindexed_buffer_proxy_binding_ptrs[i].reset();
+        else nonindexed_buffer_proxy_binding_ptrs[i] = copy_reference(in_context_state.nonindexed_buffer_proxy_binding_ptrs[i], managers ? managers->get_buffer_manager_ptr() : nullptr, true);
+    }
     indexed_buffer_proxy_binding_ptrs.clear();
     for (const auto& binding : in_context_state.indexed_buffer_proxy_binding_ptrs) {
         auto& destination = indexed_buffer_proxy_binding_ptrs[binding.first];

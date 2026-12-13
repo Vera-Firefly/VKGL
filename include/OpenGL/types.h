@@ -52,25 +52,25 @@ namespace OpenGL
     class  VKSPIRVManager;
     class  VKSwapchainManager;
 
-    typedef std::unique_ptr<GLBufferReference,       std::function<void(GLBufferReference*)> >       GLBufferReferenceUniquePtr;
-    typedef std::unique_ptr<GLContextStateReference, std::function<void(GLContextStateReference*)> > GLContextStateReferenceUniquePtr;
-    typedef std::unique_ptr<GLFramebufferReference,  std::function<void(GLFramebufferReference*)> >  GLFramebufferReferenceUniquePtr;
-    typedef std::unique_ptr<GLRenderbufferReference, std::function<void(GLRenderbufferReference*)> > GLRenderbufferReferenceUniquePtr;
-    typedef std::unique_ptr<GLShaderReference,       std::function<void(GLShaderReference*)> >       GLShaderReferenceUniquePtr;
-    typedef std::unique_ptr<GLTextureReference,      std::function<void(GLTextureReference*)> >      GLTextureReferenceUniquePtr;
-    typedef std::unique_ptr<GLVAOReference,          std::function<void(GLVAOReference*)> >          GLVAOReferenceUniquePtr;
+    typedef GLBufferReference::ReferenceUniquePtr       GLBufferReferenceUniquePtr;
+    typedef GLContextStateReference::ReferenceUniquePtr GLContextStateReferenceUniquePtr;
+    typedef GLFramebufferReference::ReferenceUniquePtr  GLFramebufferReferenceUniquePtr;
+    typedef GLRenderbufferReference::ReferenceUniquePtr GLRenderbufferReferenceUniquePtr;
+    typedef GLShaderReference::ReferenceUniquePtr       GLShaderReferenceUniquePtr;
+    typedef GLTextureReference::ReferenceUniquePtr      GLTextureReferenceUniquePtr;
+    typedef GLVAOReference::ReferenceUniquePtr          GLVAOReferenceUniquePtr;
     typedef std::unique_ptr<ThreadPool>                                                              ThreadPoolUniquePtr;
     typedef std::unique_ptr<VKBackend>                                                               VKBackendUniquePtr;
-    typedef std::unique_ptr<VKBufferReference,       std::function<void(VKBufferReference*)> >       VKBufferReferenceUniquePtr;
+    typedef VKBufferReference::ReferenceUniquePtr       VKBufferReferenceUniquePtr;
     typedef std::unique_ptr<VKFramebufferManager>                                                    VKFramebufferManagerUniquePtr;
     typedef std::unique_ptr<VKFrameGraph,            std::function<void(VKFrameGraph*)> >            VKFrameGraphUniquePtr;
     typedef std::unique_ptr<VKGFXPipelineManager>                                                    VKGFXPipelineManagerUniquePtr;
     typedef std::unique_ptr<VKRenderpassManager>                                                     VKRenderpassManagerUniquePtr;
     typedef std::unique_ptr<VKImageManager>                                                     VKImageManagerUniquePtr;
-    typedef std::unique_ptr<VKImageReference,       std::function<void(VKImageReference*)> >       VKImageReferenceUniquePtr;
+    typedef VKImageReference::ReferenceUniquePtr       VKImageReferenceUniquePtr;
     typedef std::unique_ptr<VKScheduler>                                                             VKSchedulerUniquePtr;
     typedef std::unique_ptr<VKSPIRVManager>                                                          VKSPIRVManagerUniquePtr;
-    typedef std::unique_ptr<VKSwapchainReference,    std::function<void(VKSwapchainReference*)> >    VKSwapchainReferenceUniquePtr;
+    typedef VKSwapchainReference::ReferenceUniquePtr    VKSwapchainReferenceUniquePtr;
 
     typedef uint32_t SPIRVBlobID;
 

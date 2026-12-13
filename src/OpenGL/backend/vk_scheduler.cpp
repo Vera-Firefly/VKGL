@@ -135,6 +135,7 @@ void OpenGL::VKScheduler::main_thread_entrypoint()
         if (!m_command_ring_buffer_ptr->grab_with_timeout(std::chrono::milliseconds(WAIT_PERIOD_MS),
                                                          &command_ptr) )
         {
+            m_backend_ptr->get_frame_graph_ptr()->reclaim_completed(SIZE_MAX);
             /* Time-out occurred, no commands have been submitted throughout the duration of the wait period..
              *
              * Check if the scheduler is winding up. If so, close the thread. Otherwise, keep on trying to
@@ -149,6 +150,7 @@ void OpenGL::VKScheduler::main_thread_entrypoint()
         }
 
         process_command(std::move(command_ptr) );
+        m_backend_ptr->get_frame_graph_ptr()->reclaim_completed();
     }
     while (true);
 

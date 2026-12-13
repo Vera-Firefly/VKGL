@@ -14,6 +14,7 @@
 #include "Anvil/include/misc/formats.h"
 #include "Anvil/include/misc/memory_allocator.h"
 #include "Anvil/include/misc/image_create_info.h"
+#include "OpenGL/backend/vk_depth_mipmap.h"
 #include "Anvil/include/misc/image_view_create_info.h"
 #include "Anvil/include/misc/sampler_create_info.h"
 #include "Anvil/include/wrappers/image.h"
@@ -305,15 +306,16 @@ OpenGL::VKImageReferenceUniquePtr OpenGL::VKImageManager::acquire_object(const G
                                                               ref_image_view_ptr,
                                                               ref_sampler_ptr,
                                                               in_frontend_time_marker),
-                                      [this, image_data_ptr](OpenGL::VKImageReference* reference) {
-                                          on_reference_created(image_data_ptr, reference);
+                                      this, image_data_ptr,
+                                      [](void* owner, void* object, OpenGL::VKImageReference* reference) {
+                                          static_cast<VKImageManager*>(owner)->on_reference_created(static_cast<ImageData*>(object), reference);
                                       },
-                                      [this, image_data_ptr](OpenGL::VKImageReference* reference) {
-                                          on_reference_destroyed(image_data_ptr, reference);
+                                      [](void* owner, void* object, OpenGL::VKImageReference* reference) {
+                                          static_cast<VKImageManager*>(owner)->on_reference_destroyed(static_cast<ImageData*>(object), reference);
                                       },
-                                      [this](OpenGL::VKImagePayload payload) {
-                                          return acquire_object(payload.id, payload.frontend_object_creation_time_marker,
-                                                                payload.backend_image_creation_time_marker);
+                                      [](void* owner, void*, const OpenGL::VKImagePayload& payload) {
+                                          return static_cast<VKImageManager*>(owner)->acquire_object(payload.id, payload.frontend_object_creation_time_marker,
+                                                                                                   payload.backend_image_creation_time_marker);
                                       })
     );
     vkgl_assert(new_reference_ptr != nullptr);
@@ -566,6 +568,20 @@ Anvil::ImageView* OpenGL::VKImageManager::get_attachment_view(const OpenGL::VKIm
         view = Anvil::ImageView::create(std::move(info));
     }
     return view.get();
+}
+
+std::shared_ptr<OpenGL::DepthMipmapDraw> OpenGL::VKImageManager::get_depth_mipmap(const VKImageReference* image,
+    std::shared_ptr<DepthMipmapPipeline> pipeline, uint32_t base, uint32_t last)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto& payload = image->get_payload();
+    auto& props = m_images.at(ImageMapKey(payload.id, payload.frontend_object_creation_time_marker))->image_map.at(payload.backend_image_creation_time_marker);
+    auto& draw = props->depth_mipmaps[{base, last}];
+    if (!draw) {
+        auto created = std::make_shared<DepthMipmapDraw>(std::move(pipeline), props->image_ptr.get(), base, last);
+        if (created->valid()) draw = std::move(created);
+    }
+    return draw;
 }
 
 Anvil::ImageViewUniquePtr OpenGL::VKImageManager::create_vk_image_view(const GLuint&              in_id,
