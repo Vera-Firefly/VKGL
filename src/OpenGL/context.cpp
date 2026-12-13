@@ -2621,6 +2621,14 @@ void OpenGL::Context::get_parameter(const OpenGL::ContextProperty&    in_pname,
                                     const OpenGL::GetSetArgumentType& in_arg_type,
                                     void*                             out_arg_value_ptr) const
 {
+    if (in_pname == ContextProperty::Element_Array_Buffer_Binding) {
+        GLBufferReferenceUniquePtr buffer;
+        m_gl_vao_manager_ptr->get_element_array_buffer_binding(
+            m_gl_state_manager_ptr->get_bound_vertex_array_object()->get_payload().id, nullptr, &buffer);
+        const GLuint id = buffer ? buffer->get_payload().id : 0;
+        Converters::convert(GetSetArgumentType::Unsigned_Int, &id, 1, in_arg_type, out_arg_value_ptr);
+        return;
+    }
     if (in_pname == ContextProperty::Sampler_Binding) {
         const GLuint id = m_gl_texture_manager_ptr->get_bound_sampler(m_gl_state_manager_ptr->get_state()->active_texture_unit);
         Converters::convert(GetSetArgumentType::Unsigned_Int, &id, 1, in_arg_type, out_arg_value_ptr);

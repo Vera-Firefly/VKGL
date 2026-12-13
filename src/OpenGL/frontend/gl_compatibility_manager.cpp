@@ -7,22 +7,31 @@
 #include "OpenGL/frontend/gl_compatibility_manager.h"
 #include "OpenGL/types.h"
 #include "Anvil/include/misc/types.h"
+#include "vkgl_limits.h"
+#include <algorithm>
+#include <cstring>
+#include <cstdio>
 
 OpenGL::GLCompatibilityManager::GLCompatibilityManager(const IContextObjectManagers* in_context_ptr)
-	:m_object_managers_ptr(in_context_ptr)
+    :m_fpe_state(VKGL_MAX_LIGHTS, VKGL_MAX_TEXTURE_COORDS),
+     m_object_managers_ptr(in_context_ptr)
 {
     FUN_ENTRY(DEBUG_DEPTH);
     
-	bool result = init_fpe_state();
-	
-	vkgl_assert(result != false);
-	
 }
 
 OpenGL::GLCompatibilityManager::~GLCompatibilityManager()
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
+
+    m_display_lists.clear();
+    m_compiling_list.reset();
+    if (m_fpe_vao != 0) OpenGL::vkglDeleteVertexArrays(1, &m_fpe_vao);
+    if (m_fpe_quad_buffer != 0) glDeleteBuffers(1, &m_fpe_quad_buffer);
+    if (!m_fpe_vertex_buffers.empty())
+    {
+        glDeleteBuffers(static_cast<GLsizei>(m_fpe_vertex_buffers.size()), m_fpe_vertex_buffers.data());
+    }
     {
     	for (auto& program_info_to_id_iterator : m_program_info_to_program_id_map)
     	{
@@ -35,65 +44,16 @@ OpenGL::GLCompatibilityManager::~GLCompatibilityManager()
 
 bool OpenGL::GLCompatibilityManager::FpeProgramInfo::operator==(const FpeProgramInfo& in_obj) const
 {
-	bool result = false;
-	result = (EnableAlphaTest 	== in_obj.EnableAlphaTest 		&&
-			EnableLighting 		== in_obj.EnableLighting 			&&
-			EnableFogCoord 		== in_obj.EnableFogCoord 		&&
-			EnableTexCoord 		== in_obj.EnableTexCoord 		&&
-			EnableFog 			== in_obj.EnableFog 			&&
-			EnableNormal 		== in_obj.EnableNormal 		&&
-			EnableColor 		== in_obj.EnableColor);
-	
-	{
-        for (int n = 0;
-        		n < in_obj.EnableTexCoord.size();
-        		n++)
-        {
-        	if (result && in_obj.EnableTexCoord[n] )
-        	{
-            	if (result && in_obj.EnableTextureUnit[n] )
-            	{
-            		result = ( EnableTextureUnit[n] == in_obj.EnableTextureUnit[n] );
-            		
-                	if (result && in_obj.TextureEnvMode[n] )
-                	{
-                		result = ( TextureEnvMode[n] == in_obj.TextureEnvMode[n] );
-                	}
-            	}
-            	if (result && in_obj.EnableTexMatrix[n] )
-            	{
-            		result = ( EnableTexMatrix[n] == in_obj.EnableTexMatrix[n] );
-            	}
-        	}
-        }
-        if (result && in_obj.EnableAlphaTest)
-        {
-            result = ( AlphaFunc == in_obj.AlphaFunc );
-        }
-        if (result && in_obj.EnableFog)
-        {
-            result = ( FogMode == in_obj.FogMode );
-        }
-        if (result && in_obj.EnableLighting)
-        {
-            result = (( EnableLight 		== in_obj.EnableLight ) 		&&
-            		( EnableColorMaterial == in_obj.EnableColorMaterial ) &&
-            		( LightModelMode 	== in_obj.LightModelMode ) 	);
-            
-            if (result && in_obj.EnableColorMaterial)
-            {
-                result = (( FrontMaterialMode == in_obj.FrontMaterialMode ) &&
-                		( BackMaterialMode == in_obj.BackMaterialMode ) );
-            }
-        }
-        if (result && in_obj.EnableNormal)
-        {
-            result = (( EnableRescaleNormal == in_obj.EnableRescaleNormal ) &&
-            		( EnableNormalize 		== in_obj.EnableNormalize ) 		);
-        }
-	}
-	
-	return result;
+    return EnableAlphaTest == in_obj.EnableAlphaTest && AlphaFunc == in_obj.AlphaFunc &&
+           EnableLighting == in_obj.EnableLighting && EnableFogCoord == in_obj.EnableFogCoord &&
+           EnableTexCoord == in_obj.EnableTexCoord && EnableTextureUnit == in_obj.EnableTextureUnit &&
+           TextureEnvMode == in_obj.TextureEnvMode && TextureCombine == in_obj.TextureCombine && EnableTexMatrix == in_obj.EnableTexMatrix &&
+           EnableFog == in_obj.EnableFog && FogMode == in_obj.FogMode &&
+           EnableNormal == in_obj.EnableNormal && EnableColor == in_obj.EnableColor &&
+           EnableLight == in_obj.EnableLight && EnableColorMaterial == in_obj.EnableColorMaterial &&
+           LightModelMode == in_obj.LightModelMode && FrontMaterialMode == in_obj.FrontMaterialMode &&
+           BackMaterialMode == in_obj.BackMaterialMode && EnableRescaleNormal == in_obj.EnableRescaleNormal &&
+           EnableNormalize == in_obj.EnableNormalize && FlatShading == in_obj.FlatShading;
 }
 
 std::size_t OpenGL::GLCompatibilityManager::FpeProgramInfo::operator()(const FpeProgramInfo& in_obj) const noexcept
@@ -123,6 +83,16 @@ std::size_t OpenGL::GLCompatibilityManager::FpeProgramInfo::operator()(const Fpe
                 	if (in_obj.TextureEnvMode[n] )
                 	{
                 		result_hash = result_hash * 31 + std::hash<GLint>()				( in_obj.TextureEnvMode[n] );
+                        if (in_obj.TextureEnvMode[n] == GL_COMBINE) {
+                            const auto& combine = in_obj.TextureCombine[n];
+                            auto add = [&](GLint value) { result_hash = result_hash * 31 + std::hash<GLint>()(value); };
+                            add(combine.rgb); add(combine.alpha);
+                            for (auto value : combine.rgb_sources) add(value);
+                            for (auto value : combine.alpha_sources) add(value);
+                            for (auto value : combine.rgb_operands) add(value);
+                            for (auto value : combine.alpha_operands) add(value);
+                            add(combine.rgb_scale); add(combine.alpha_scale);
+                        }
                 	}
             	}
             	if (in_obj.EnableTexMatrix[n] )
@@ -157,31 +127,120 @@ std::size_t OpenGL::GLCompatibilityManager::FpeProgramInfo::operator()(const Fpe
             result_hash = result_hash * 31 + std::hash<int>()				( in_obj.EnableNormalize );
         }
     }
-	vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
-	{
-    	uint32_t temp_value;
-    	
-    	vkgl_printf("line = %d", in_obj.EnableAlphaTest);
-    	vkgl_printf("line = %d", in_obj.EnableLighting);
-    	vkgl_printf("line = %d", in_obj.EnableFogCoord);
-    	vkgl_printf("line = %d", in_obj.EnableColorMaterial);
-    	vkgl_printf("line = %d", in_obj.EnableFog);
-    	vkgl_printf("line = %d", in_obj.EnableNormal);
-    	vkgl_printf("line = %d", in_obj.EnableColor);
-    	vkgl_printf("line = %d", in_obj.AlphaFunc);
-    	vkgl_printf("line = %d", in_obj.FogMode);
-    	vkgl_printf("line = %d", in_obj.LightModelMode);
-    	vkgl_printf("line = %d", in_obj.FrontMaterialMode);
-    	vkgl_printf("line = %d", in_obj.BackMaterialMode);
-    	vkgl_printf("line = %d", in_obj.EnableRescaleNormal);
-    	vkgl_printf("line = %d", in_obj.EnableNormalize);
-    	for (int n = 0; n < in_obj.EnableTextureUnit.size(); n++) vkgl_printf("in_obj.EnableTextureUnit[%d] = %d", n, temp_value = in_obj.EnableTextureUnit[n] );
-    	for (int n = 0; n < in_obj.TextureEnvMode.size(); n++) vkgl_printf("in_obj.TextureEnvMode[%d] = %d", n, temp_value = in_obj.TextureEnvMode[n] );
-    	for (int n = 0; n < in_obj.EnableLight.size(); n++) vkgl_printf("in_obj.EnableLight[%d] = %d", n, temp_value = in_obj.EnableLight[n] );
-    	for (int n = 0; n < in_obj.EnableTexCoord.size(); n++) vkgl_printf("in_obj.EnableTexCoord[%d] = %d", n, temp_value = in_obj.EnableTexCoord[n] );
-    	for (int n = 0; n < in_obj.EnableTexMatrix.size(); n++) vkgl_printf("in_obj.EnableTexMatrix[%d] = %d", n, temp_value = in_obj.EnableTexMatrix[n] );
-	}
+    result_hash = result_hash * 31 + std::hash<bool>()(in_obj.FlatShading);
 	return result_hash;
+}
+
+std::string OpenGL::GLCompatibilityManager::texture_combine_code(size_t unit, const FpeState::FpeTextureEnv::Combine& combine)
+{
+    const auto suffix = std::to_string(unit);
+    const auto prefix = "combine" + suffix;
+    auto source = [&](GLint name) -> std::string {
+        switch (name) {
+            case GL_TEXTURE: return "TexColor" + suffix;
+            case GL_CONSTANT: return "gl_TextureEnvColor[" + suffix + "]";
+            case GL_PRIMARY_COLOR: return "vColor";
+            default:
+                if (name >= GL_TEXTURE0 && name < GL_TEXTURE0 + VKGL_MAX_TEXTURE_COORDS)
+                    return "TexColor" + std::to_string(name - GL_TEXTURE0);
+                return "lFragColor";
+        }
+    };
+    std::string code;
+    for (size_t i = 0; i < 3; ++i) {
+        auto rgb = source(combine.rgb_sources[i]);
+        switch (combine.rgb_operands[i]) {
+            case GL_SRC_ALPHA: rgb = "vec3(" + rgb + ".a)"; break;
+            case GL_ONE_MINUS_SRC_ALPHA: rgb = "vec3(1.0 - " + rgb + ".a)"; break;
+            case GL_ONE_MINUS_SRC_COLOR: rgb = "(vec3(1.0) - " + rgb + ".rgb)"; break;
+            default: rgb += ".rgb"; break;
+        }
+        auto alpha = source(combine.alpha_sources[i]) + ".a";
+        if (combine.alpha_operands[i] == GL_ONE_MINUS_SRC_ALPHA) alpha = "(1.0 - " + alpha + ")";
+        code += "vec3 " + prefix + "rgb" + std::to_string(i) + " = " + rgb + ";\n";
+        code += "float " + prefix + "alpha" + std::to_string(i) + " = " + alpha + ";\n";
+    }
+    auto operation = [&](GLint mode, const std::string& component) -> std::string {
+        const auto a = prefix + component + "0", b = prefix + component + "1", c = prefix + component + "2";
+        switch (mode) {
+            case GL_REPLACE: return a;
+            case GL_MODULATE: return a + " * " + b;
+            case GL_ADD: return a + " + " + b;
+            case GL_ADD_SIGNED: return a + " + " + b + " - 0.5";
+            case GL_INTERPOLATE: return "mix(" + b + ", " + a + ", " + c + ")";
+            case GL_SUBTRACT: return a + " - " + b;
+            case GL_DOT3_RGB:
+            case GL_DOT3_RGBA: return "vec3(4.0 * dot(" + a + " - vec3(0.5), " + b + " - vec3(0.5)))";
+            default: return a;
+        }
+    };
+    code += "lFragColor.rgb = clamp((" + operation(combine.rgb, "rgb") + ") * " + std::to_string(combine.rgb_scale) + ".0, 0.0, 1.0);\n";
+    if (combine.rgb == GL_DOT3_RGBA) code += "lFragColor.a = lFragColor.r;\n";
+    else code += "lFragColor.a = clamp((" + operation(combine.alpha, "alpha") + ") * " + std::to_string(combine.alpha_scale) + ".0, 0.0, 1.0);\n";
+    return code;
+}
+
+GLenum OpenGL::GLCompatibilityManager::set_texture_env(GLenum target, GLenum name, const GLfloat* values)
+{
+    if (target != GL_TEXTURE_ENV) return GL_INVALID_ENUM;
+    const auto unit = m_fpe_state.state.current_active_texture_unit;
+    auto& env = m_fpe_state.texture_env;
+    auto& combine = env.combine[unit];
+    if (name == GL_TEXTURE_ENV_COLOR) {
+        for (size_t i = 0; i < 4; ++i) env.texture_env_color[unit][i] = std::clamp(values[i], 0.0f, 1.0f);
+        return GL_NO_ERROR;
+    }
+    const auto value = static_cast<GLint>(*values);
+    auto valid_mode = [](GLint mode, bool rgb) {
+        return mode == GL_REPLACE || mode == GL_MODULATE || mode == GL_ADD || mode == GL_ADD_SIGNED ||
+            mode == GL_INTERPOLATE || mode == GL_SUBTRACT || (rgb && (mode == GL_DOT3_RGB || mode == GL_DOT3_RGBA));
+    };
+    if (name == GL_TEXTURE_ENV_MODE) {
+        if (value != GL_REPLACE && value != GL_MODULATE && value != GL_DECAL && value != GL_BLEND && value != GL_ADD && value != GL_COMBINE)
+            return GL_INVALID_ENUM;
+        env.texture_env_mode[unit] = value;
+    } else if (name == GL_COMBINE_RGB || name == GL_COMBINE_ALPHA) {
+        if (!valid_mode(value, name == GL_COMBINE_RGB)) return GL_INVALID_ENUM;
+        (name == GL_COMBINE_RGB ? combine.rgb : combine.alpha) = value;
+    } else if ((name >= GL_SOURCE0_RGB && name <= GL_SOURCE2_RGB) || (name >= GL_SOURCE0_ALPHA && name <= GL_SOURCE2_ALPHA)) {
+        if (value != GL_TEXTURE && value != GL_CONSTANT && value != GL_PRIMARY_COLOR && value != GL_PREVIOUS &&
+            !(value >= GL_TEXTURE0 && value < GL_TEXTURE0 + static_cast<GLint>(env.combine.size()))) return GL_INVALID_ENUM;
+        if (name <= GL_SOURCE2_RGB) combine.rgb_sources[name - GL_SOURCE0_RGB] = value;
+        else combine.alpha_sources[name - GL_SOURCE0_ALPHA] = value;
+    } else if ((name >= GL_OPERAND0_RGB && name <= GL_OPERAND2_RGB) || (name >= GL_OPERAND0_ALPHA && name <= GL_OPERAND2_ALPHA)) {
+        const bool rgb = name <= GL_OPERAND2_RGB;
+        if (value != GL_SRC_ALPHA && value != GL_ONE_MINUS_SRC_ALPHA && !(rgb && (value == GL_SRC_COLOR || value == GL_ONE_MINUS_SRC_COLOR)))
+            return GL_INVALID_ENUM;
+        if (rgb) combine.rgb_operands[name - GL_OPERAND0_RGB] = value;
+        else combine.alpha_operands[name - GL_OPERAND0_ALPHA] = value;
+    } else if (name == GL_RGB_SCALE || name == GL_ALPHA_SCALE) {
+        if (*values != 1.0f && *values != 2.0f && *values != 4.0f) return GL_INVALID_VALUE;
+        (name == GL_RGB_SCALE ? combine.rgb_scale : combine.alpha_scale) = value;
+    } else return GL_INVALID_ENUM;
+    return GL_NO_ERROR;
+}
+
+bool OpenGL::GLCompatibilityManager::get_texture_env(GLenum target, GLenum name, GLfloat* values) const
+{
+    if (target != GL_TEXTURE_ENV) return false;
+    const auto unit = m_fpe_state.state.current_active_texture_unit;
+    const auto& env = m_fpe_state.texture_env;
+    const auto& combine = env.combine[unit];
+    switch (name) {
+        case GL_TEXTURE_ENV_COLOR: std::memcpy(values, glm::value_ptr(env.texture_env_color[unit]), 4 * sizeof(GLfloat)); return true;
+        case GL_TEXTURE_ENV_MODE: *values = env.texture_env_mode[unit]; return true;
+        case GL_COMBINE_RGB: *values = combine.rgb; return true;
+        case GL_COMBINE_ALPHA: *values = combine.alpha; return true;
+        case GL_RGB_SCALE: *values = combine.rgb_scale; return true;
+        case GL_ALPHA_SCALE: *values = combine.alpha_scale; return true;
+        default: break;
+    }
+    if (name >= GL_SOURCE0_RGB && name <= GL_SOURCE2_RGB) *values = combine.rgb_sources[name - GL_SOURCE0_RGB];
+    else if (name >= GL_SOURCE0_ALPHA && name <= GL_SOURCE2_ALPHA) *values = combine.alpha_sources[name - GL_SOURCE0_ALPHA];
+    else if (name >= GL_OPERAND0_RGB && name <= GL_OPERAND2_RGB) *values = combine.rgb_operands[name - GL_OPERAND0_RGB];
+    else if (name >= GL_OPERAND0_ALPHA && name <= GL_OPERAND2_ALPHA) *values = combine.alpha_operands[name - GL_OPERAND0_ALPHA];
+    else return false;
+    return true;
 }
 
 OpenGL::FpeState* OpenGL::GLCompatibilityManager::get_fpe_state(void)
@@ -337,6 +396,7 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
 			m_temp_fpe_program_info.EnableNormalize 	= m_fpe_state.state.normalize_enabled;
 			m_temp_fpe_program_info.EnableTextureUnit 	= m_fpe_state.state.texture_unit_enabled;
 			m_temp_fpe_program_info.TextureEnvMode 	= m_fpe_state.texture_env.texture_env_mode;
+            m_temp_fpe_program_info.TextureCombine = m_fpe_state.texture_env.combine;
 			m_temp_fpe_program_info.EnableLighting 		= m_fpe_state.state.lighting_enabled;
 			m_temp_fpe_program_info.EnableFogCoord 		= m_fpe_state.vertex_arrays.fog_coord_array.enabled;
 			m_temp_fpe_program_info.EnableLight 		= m_fpe_state.state.light_enabled;
@@ -344,7 +404,8 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
 			m_temp_fpe_program_info.EnableFog 			= m_fpe_state.state.fog_enabled;
 			m_temp_fpe_program_info.EnableTexMatrix 	= m_fpe_state.state.tex_matrix_enabled;
 			m_temp_fpe_program_info.EnableNormal 		= m_fpe_state.vertex_arrays.normal_array.enabled;
-			m_temp_fpe_program_info.EnableColor 		= m_fpe_state.vertex_arrays.color_array.enabled;
+            m_temp_fpe_program_info.EnableColor = true;
+            m_temp_fpe_program_info.FlatShading = shade_model == GL_FLAT;
 	
 			m_temp_fpe_program_info.AlphaFunc 			= m_fpe_state.alpha_test.alpha_func;
 			m_temp_fpe_program_info.FogMode 			= m_fpe_state.fog.mode;
@@ -356,8 +417,18 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
 					i < m_fpe_state.vertex_arrays.tex_coord_arrays.size();
 					++i)
 			{
-				m_temp_fpe_program_info.EnableTexCoord[i] 		= m_fpe_state.vertex_arrays.tex_coord_arrays[i].enabled;
+                m_temp_fpe_program_info.EnableTexCoord[i] = m_fpe_state.state.texture_unit_enabled[i];
 			}
+            for (size_t i = 0; i < m_temp_fpe_program_info.EnableTextureUnit.size(); ++i) {
+                if (!m_temp_fpe_program_info.EnableTextureUnit[i] || m_temp_fpe_program_info.TextureEnvMode[i] != GL_COMBINE) continue;
+                const auto& combine = m_temp_fpe_program_info.TextureCombine[i];
+                for (auto source : combine.rgb_sources)
+                    if (source >= GL_TEXTURE0 && source < GL_TEXTURE0 + static_cast<GLint>(m_temp_fpe_program_info.EnableTexCoord.size()))
+                        m_temp_fpe_program_info.EnableTexCoord[source - GL_TEXTURE0] = true;
+                for (auto source : combine.alpha_sources)
+                    if (source >= GL_TEXTURE0 && source < GL_TEXTURE0 + static_cast<GLint>(m_temp_fpe_program_info.EnableTexCoord.size()))
+                        m_temp_fpe_program_info.EnableTexCoord[source - GL_TEXTURE0] = true;
+            }
 	}
 	
 	auto program_info_to_id_iterator = m_program_info_to_program_id_map.find(m_temp_fpe_program_info);
@@ -368,8 +439,8 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
 	}
 	else
 	{
-		GLuint vertex_shader_id;
-		GLuint fragment_shader_id;
+        GLuint vertex_shader_id = 0;
+        GLuint fragment_shader_id = 0;
 		GLuint program_id;
 		
 		
@@ -427,7 +498,7 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
     
     "void ComputeFog(float dist){" "\n"
     "	////POINT_A////" "\n"
-    "	clamp(vFactor.x, 0.0, 1.0);" "\n"
+    "	vFactor.x = clamp(vFactor.x, 0.0, 1.0);" "\n"
     "}" "\n"
     
     		;
@@ -505,7 +576,7 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
     "" "\n"
     "void ComputeLighting(){" "\n"
     "" "\n"
-    "	if (lNormal.z <= 0.0 && ////POINT_A////){" "\n"
+    "	if (!(lNormal.z < 0.0 && ////POINT_A////)){" "\n"
     "    	lMaterialAmbient = gl_FrontMaterial.ambient;" "\n"
     "    	lMaterialDiffuse = gl_FrontMaterial.diffuse;" "\n"
     "    	lMaterialSpecular = gl_FrontMaterial.specular;" "\n"
@@ -572,7 +643,7 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
                 			POINT_C = "lMaterialDiffuse = lColor;";
                 		} else if (BackMaterial_mode == GL_AMBIENT_AND_DIFFUSE){
                 			POINT_C = "lMaterialAmbient = lColor;"
-                						"MaterialDiffuse = lColor;";
+                                        "lMaterialDiffuse = lColor;";
                 		} else if (BackMaterial_mode == GL_SPECULAR){
                 			POINT_C = "lMaterialSpecular = lColor;";
                 		} else {
@@ -620,12 +691,12 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
     			
     			
                 	if (EnableColor){
-                		POINT_G += string_format("lColor = gl_Color;");
+                        POINT_G += string_format("lColor = gl_Color;");
                 	} else {
-                		POINT_G += string_format("lColor = vec4(0.0);");
+                        POINT_G += string_format("lColor = gl_Color;");
                 	}
                 	
-                	if (EnableNormal){
+                    if (EnableNormal || EnableLighting){
                 		POINT_C += string_format("lNormal = gl_NormalMatrix * gl_Normal;");
                     	if (EnableRescaleNormal){
                     		POINT_C += string_format("lNormal = gl_NormalScale * lNormal;");
@@ -648,16 +719,16 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
                 		if (EnableFogCoord){
                 			POINT_E += string_format("ComputeFog(gl_FogCoord);");
                 		}else{
-                			POINT_E += string_format("ComputeFog(-lEye.z);");
+                            POINT_E += string_format("ComputeFog(abs(lEye.z));");
                 		}	
                 	}
                 	
                 	for(int i = 0; i < EnableTexCoord.size(); i++){
                 		if (EnableTexCoord[i]){
-                			POINT_F += string_format("gl_TexCoord[%d] = gl_MultiTexCoord%d", i, i);
-                			if (EnableTexMatrix[i]){
-                				POINT_F += string_format(" * gl_TextureMatrix[%d]", i);
-            				}
+                            if (EnableTexMatrix[i])
+                                POINT_F += string_format("gl_TexCoord[%d] = gl_TextureMatrix[%d] * gl_MultiTexCoord%d", i, i, i);
+                            else
+                                POINT_F += string_format("gl_TexCoord[%d] = gl_MultiTexCoord%d", i, i);
             				POINT_F += string_format(";\n");
                 		}
                 	}
@@ -680,7 +751,9 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
             	VertexShaderFramework.replace(F_G, std::string("////POINT_G////").size(), POINT_G);
     		}
         	
-        	const char* vsh_str = VertexShaderFramework.c_str();
+            if (m_temp_fpe_program_info.FlatShading)
+                VertexShaderFramework.replace(VertexShaderFramework.find("varying lowp vec4"), 7, "flat varying");
+            const char* vsh_str = VertexShaderFramework.c_str();
         	
         	vertex_shader_id = glCreateShader(GL_VERTEX_SHADER);
         	
@@ -697,7 +770,10 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
                 {
                     char infoLog[1024];
                     glGetShaderInfoLog(vertex_shader_id, 1024, NULL, infoLog);
-                    vkgl_printf("ERROR: failed to complie fpe vertex shader:\n>>>>INFO>>>>\n%s\n>>>>>>>>", infoLog);
+                    std::fprintf(stderr, "VKGL fixed-function vertex shader compilation failed: %s\n", infoLog);
+                    glDeleteShader(vertex_shader_id);
+                    m_program_info_to_program_id_map[m_temp_fpe_program_info] = 0;
+                    return 0;
                 }
         	}
         	
@@ -711,7 +787,7 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
     "#version 120" "\n"
     "" "\n"
     "//Uniforms:" "\n"
-    "uniform sampler2D _gl_TexSampler[gl_MaxTextureUnits];" "\n"
+    "////SAMPLERS////" "\n"
     "uniform float _gl_AlphaRef;" "\n"
     "" "\n"
     "//Varyings:" "\n"
@@ -794,12 +870,12 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
                     }
                 	
                 	if (EnableFog){
-        				POINT_B += string_format("lFragColor = mix(gl_Fog.color, lFragColor, vFactor.x);");
+                        POINT_B += string_format("lFragColor.rgb = mix(gl_Fog.color.rgb, lFragColor.rgb, vFactor.x);");
                 	}
                 	
                 	for(int i = 0; i < EnableTexCoord.size(); i++){
-                		if (EnableTexCoord[i] && EnableTextureUnit[i]){
-                			POINT_A += string_format("vec4 TexColor%d = texture2DProj(_gl_TexSampler[%d], gl_TexCoord[%d]);", i, i, i);
+                        if (EnableTexCoord[i]){
+                            POINT_A += string_format("vec4 TexColor%d = texture2DProj(_gl_TexSampler%d, gl_TexCoord[%d]);", i, i, i);
                 			POINT_A += string_format("\n");
             			}
         			}
@@ -830,7 +906,7 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
                                     break;
                 
                                 case GL_COMBINE:
-                                    vkgl_not_implemented();
+                                    POINT_A += texture_combine_code(i, m_temp_fpe_program_info.TextureCombine[i]);
                                     break;
                 
                             	default:
@@ -856,7 +932,14 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
             	FragmentShaderFramework.replace(F_E, std::string("////POINT_E////").size(), POINT_E);
     		}
         	
-        	const char* fsh_str = FragmentShaderFramework.c_str();
+            if (m_temp_fpe_program_info.FlatShading)
+                FragmentShaderFramework.replace(FragmentShaderFramework.find("varying lowp vec4"), 7, "flat varying");
+            std::string samplers;
+            for (size_t i = 0; i < m_temp_fpe_program_info.EnableTextureUnit.size(); ++i)
+                if (m_temp_fpe_program_info.EnableTexCoord[i])
+                    samplers += string_format("uniform sampler2D _gl_TexSampler%d;\n", int(i));
+            FragmentShaderFramework.replace(FragmentShaderFramework.find("////SAMPLERS////"), std::strlen("////SAMPLERS////"), samplers);
+            const char* fsh_str = FragmentShaderFramework.c_str();
         	
         	fragment_shader_id = glCreateShader(GL_FRAGMENT_SHADER);
         	
@@ -873,7 +956,11 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
                 {
                     char infoLog[1024];
                     glGetShaderInfoLog(fragment_shader_id, 1024, NULL, infoLog);
-                    vkgl_printf("ERROR: failed to complie fpe fragment shader:\n>>>>INFO>>>>\n%s\n>>>>>>>>", infoLog);
+                    std::fprintf(stderr, "VKGL fixed-function fragment shader compilation failed: %s\n", infoLog);
+                    glDeleteShader(vertex_shader_id);
+                    glDeleteShader(fragment_shader_id);
+                    m_program_info_to_program_id_map[m_temp_fpe_program_info] = 0;
+                    return 0;
                 }
         	}
     	}
@@ -897,11 +984,19 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
             {
                 char infoLog[1024];
                 glGetProgramInfoLog(program_id, 1024, NULL, infoLog);
-                vkgl_printf("ERROR: failed to link fpe program:\n>>>>INFO>>>>\n%s\n>>>>>>>>", infoLog);
+                std::fprintf(stderr, "VKGL fixed-function program linking failed: %s\n", infoLog);
+                glDeleteShader(vertex_shader_id);
+                glDeleteShader(fragment_shader_id);
+                glDeleteProgram(program_id);
+                m_program_info_to_program_id_map[m_temp_fpe_program_info] = 0;
+                return 0;
             }
     	}
     	
-    	m_program_info_to_program_id_map[m_temp_fpe_program_info] = program_id;
+        glDeleteShader(vertex_shader_id);
+        glDeleteShader(fragment_shader_id);
+        m_program_id_to_program_state_map[program_id].fixed_function = true;
+        m_program_info_to_program_id_map[m_temp_fpe_program_info] = program_id;
     	
     	result_program = program_id;
     	
@@ -915,189 +1010,83 @@ uint32_t OpenGL::GLCompatibilityManager::get_fpe_program(void)
 bool OpenGL::GLCompatibilityManager::update_fpe_vertex_buffers(GLsizei in_vertex_num)
 {
     FUN_ENTRY(DEBUG_DEPTH);
-    
-	bool result = false;
-	
-	const auto 														previous_current_bound_buffer = m_fpe_state.state.current_bound_buffer;
-	std::vector<OpenGL::FpeState::FpeVertexArrays::FpeClientArray*> fpe_enabled_client_array_ptrs;
-	std::vector<GLsizei> 											new_fpe_buffer_sizes;
-	
-	{
-    	for (int i = 0;
-    			i < 7 + m_fpe_state.vertex_arrays.tex_coord_arrays.size();
-    			i++)
-    	{
-    		auto fpe_client_array_ptr = get_fpe_client_array_ptr(i);
-    		if (fpe_client_array_ptr == nullptr)
-    		{
-    			break;
-    		}
-    		
-    		bool&			enabled 	= fpe_client_array_ptr->enabled;
-            if (enabled == false)
-            {
-            	continue;
-            }
-            
-    		uint32_t&		bound_buffer 	= fpe_client_array_ptr->bound_buffer;
-    		uint32_t&		fpe_buffer 		= fpe_client_array_ptr->fpe_buffer;
-            if (bound_buffer != 0)
-            {
-            	if (fpe_buffer != 0)
-            	{
-            		glDeleteBuffers(1,
-            					&fpe_buffer);
-            		
-            		fpe_buffer = 0;
-            	}
-            	
-            	continue;
-            }
-            
-    		GLint			size 			= fpe_client_array_ptr->size;
-            GLenum		  type 			= fpe_client_array_ptr->type;
-            GLsizei			stride 			= fpe_client_array_ptr->stride;
-            const GLvoid* pointer 			= fpe_client_array_ptr->pointer;
-            
-            GLsizei			n_bytes_of_type	= OpenGL::Utils::get_n_bytes_for_vertex_attribute_array_type(OpenGL::Utils::get_vertex_attribute_array_type_for_gl_enum(type) );
-        	GLsizei 		new_fpe_buffer_size = in_vertex_num * ((stride == 0) ? size * n_bytes_of_type
-        																			: stride);
-        	
-        	fpe_enabled_client_array_ptrs.push_back(fpe_client_array_ptr);
-        	new_fpe_buffer_sizes.push_back        (new_fpe_buffer_size);
-        }
-        
-        vkgl_assert(fpe_enabled_client_array_ptrs.size() == new_fpe_buffer_sizes.size() );
-    }
-    
-    /* Merges some interleaved client vertex arrays into a single VBO if possible.. */
+
+    if (in_vertex_num <= 0)
     {
-    	std::vector<uint32_t> index_to_fpe_merged_client_array_ptr_map;
-        
-        for (int i = 0;
-        		i < fpe_enabled_client_array_ptrs.size();
-        		i++)
-        {
-            const uint8_t* start_ptr 			= nullptr;
-            const uint8_t* end_ptr 				= nullptr;
-            GLsizei        final_fpe_buffer_size = 0;
-            
-            auto fpe_client_array_ptr = fpe_enabled_client_array_ptrs.at(i);
-            auto new_fpe_buffer_size = new_fpe_buffer_sizes.at		  (i);
-            
-    		uint32_t		fpe_buffer 		= fpe_client_array_ptr->fpe_buffer;
-    		GLsizei			fpe_buffer_size = fpe_client_array_ptr->fpe_buffer_size;
-    		
-            const uint8_t* pointer 			= (const uint8_t*)fpe_client_array_ptr->pointer;
-            
-            start_ptr = pointer;
-            end_ptr  = pointer + new_fpe_buffer_size;
-            
-            /* Iterate through each vertex array and find the one that can be merged. */
-            for (int n = 0;
-            		n < fpe_enabled_client_array_ptrs.size();
-            		n++)
-            {
-    	        auto next_fpe_client_array_ptr = fpe_enabled_client_array_ptrs.at(n);
-                auto next_new_fpe_buffer_size = new_fpe_buffer_sizes.at		  (n);
-                
-                const uint8_t* next_pointer 	= (const uint8_t*)next_fpe_client_array_ptr->pointer;
-                
-                /* Ensure that two vertex arrays are adjacent or have shared parts. */
-                if (start_ptr <= next_pointer + next_new_fpe_buffer_size &&
-                	end_ptr >= next_pointer									)
-                {
-                    /* Update the final scope of the arrays to be merged */
-                    if (next_pointer < start_ptr)
-                    {
-                    	start_ptr = next_pointer;
-                    }
-                    if (next_pointer + next_new_fpe_buffer_size > end_ptr)
-                    {
-                    	end_ptr = next_pointer + next_new_fpe_buffer_size;
-                    }
-                    
-                    index_to_fpe_merged_client_array_ptr_map.push_back(n);
-                }
-            }
-            
-            final_fpe_buffer_size = end_ptr - start_ptr;
-            
-            /* Update the data of the merged arrays. */
-            {
-            	if (final_fpe_buffer_size > fpe_buffer_size)
-            	{
-    	        	if (fpe_buffer != 0)
-                	{
-                		glDeleteBuffers(1,
-                						&fpe_buffer);
-                	}
-                	
-            		glGenBuffers(1,
-            					&fpe_buffer);
-            		
-            		glBindBuffer(GL_ARRAY_BUFFER,
-            					fpe_buffer);
-            		
-            		glBufferData(GL_ARRAY_BUFFER,
-            					final_fpe_buffer_size,
-            					start_ptr,
-            					GL_DYNAMIC_DRAW);
-            		
-            		glBindBuffer(GL_ARRAY_BUFFER,
-            					0);
-            	}
-            	else
-            	{
-            		glBindBuffer(GL_ARRAY_BUFFER,
-            					fpe_buffer);
-            		
-            		glBufferSubData(GL_ARRAY_BUFFER,
-            						0,
-            						final_fpe_buffer_size,
-            						start_ptr);
-            		
-            		glBindBuffer(GL_ARRAY_BUFFER,
-            					0);
-            	}
-        	}
-            
-            /* Also update the same info to each merged array. */
-            {
-            	for (auto& index : index_to_fpe_merged_client_array_ptr_map)
-            	{
-            		auto current_fpe_client_array_ptr				= fpe_enabled_client_array_ptrs.at(index);
-            		
-            		current_fpe_client_array_ptr->fpe_buffer 		= fpe_buffer;
-            		current_fpe_client_array_ptr->fpe_buffer_size 	= final_fpe_buffer_size;
-            		/* The pointer is updated to a specific offset of the merged vertex buffer
-            		 * and used by subsequent glVertexAttribPointer() calls.
-            		 */
-            		current_fpe_client_array_ptr->pointer 			= (const GLvoid*)((const uint8_t*)current_fpe_client_array_ptr->pointer - start_ptr);
-            		
-            	}
-            	
-            	for (auto& index : index_to_fpe_merged_client_array_ptr_map)
-            	{
-            		/* Remove the merged vertex arrays. */
-            		fpe_enabled_client_array_ptrs.erase(fpe_enabled_client_array_ptrs.begin() + index);
-            	}
-            	
-            	index_to_fpe_merged_client_array_ptr_map.clear();
-            }
-            
-            /* All done.
-             * Reset it to start processing the next set of vertex arrays to be merged.
-             */
-            i = 0;
-        }
+        return true;
     }
-    
-	glBindBuffer(GL_ARRAY_BUFFER,
-				previous_current_bound_buffer);
-	
-	result = true;
-	return result;
+
+    using ClientArray = OpenGL::FpeState::FpeVertexArrays::FpeClientArray;
+    struct ClientRange
+    {
+        ClientArray* array;
+        uintptr_t begin;
+        uintptr_t end;
+    };
+    std::vector<ClientRange> ranges;
+    for (uint32_t i = 0; i < 7 + m_fpe_state.vertex_arrays.tex_coord_arrays.size(); ++i)
+    {
+        auto* array = get_fpe_client_array_ptr(i);
+        if (!array->enabled || array->bound_buffer != 0)
+        {
+            continue;
+        }
+
+        const auto element_size = static_cast<uintptr_t>(array->size) *
+            OpenGL::Utils::get_n_bytes_for_vertex_attribute_array_type(
+                OpenGL::Utils::get_vertex_attribute_array_type_for_gl_enum(array->type));
+        const auto stride = array->stride == 0 ? element_size : static_cast<uintptr_t>(array->stride);
+        const auto begin = reinterpret_cast<uintptr_t>(array->pointer);
+        if (array->pointer == nullptr || array->size <= 0 || array->stride < 0 ||
+            element_size == 0 || begin > UINTPTR_MAX - element_size ||
+            static_cast<uintptr_t>(in_vertex_num - 1) > (UINTPTR_MAX - begin - element_size) / stride)
+        {
+            return false;
+        }
+        ranges.push_back({array, begin, begin + (in_vertex_num - 1) * stride + element_size});
+    }
+
+    std::sort(ranges.begin(), ranges.end(), [](const ClientRange& a, const ClientRange& b)
+    {
+        return a.begin < b.begin;
+    });
+
+    const auto previous_buffer = m_fpe_state.state.current_bound_buffer;
+    size_t group = 0;
+    for (size_t first = 0; first < ranges.size(); ++group)
+    {
+        const auto begin = ranges[first].begin;
+        auto end = ranges[first].end;
+        size_t next = first + 1;
+        while (next < ranges.size() && ranges[next].begin <= end)
+        {
+            end = std::max(end, ranges[next].end);
+            ++next;
+        }
+        if (end - begin > static_cast<uintptr_t>(PTRDIFF_MAX))
+        {
+            glBindBuffer(GL_ARRAY_BUFFER, previous_buffer);
+            return false;
+        }
+        if (group == m_fpe_vertex_buffers.size())
+        {
+            GLuint buffer = 0;
+            glGenBuffers(1, &buffer);
+            m_fpe_vertex_buffers.push_back(buffer);
+        }
+        const auto buffer = m_fpe_vertex_buffers[group];
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(end - begin),
+                     reinterpret_cast<const void*>(begin), GL_DYNAMIC_DRAW);
+        for (size_t i = first; i < next; ++i)
+        {
+            ranges[i].array->fpe_buffer = buffer;
+            ranges[i].array->fpe_offset = ranges[i].begin - begin;
+        }
+        first = next;
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, previous_buffer);
+    return true;
 }
 
 bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_program)
@@ -1111,6 +1100,40 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
 	
 	auto& program_state = program_iterator->second;
 	auto& uniform_locations = program_state.uniform_locations;
+    auto changed = [&](GLint location, const void* data, size_t bytes)
+    {
+        if (location == -1) return false;
+        if (!program_state.fixed_function) return true;
+        auto& previous = program_state.uniform_values[location];
+        if (previous.size() == bytes && std::memcmp(previous.data(), data, bytes) == 0) return false;
+        previous.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + bytes);
+        return true;
+    };
+    auto glUniform1f = [&](GLint location, GLfloat value)
+    {
+        if (changed(location, &value, sizeof(value))) ::glUniform1f(location, value);
+    };
+    auto glUniform1i = [&](GLint location, GLint value)
+    {
+        if (changed(location, &value, sizeof(value))) ::glUniform1i(location, value);
+    };
+    auto glUniform3fv = [&](GLint location, GLsizei count, const GLfloat* value)
+    {
+        if (changed(location, value, count * 3 * sizeof(GLfloat))) ::glUniform3fv(location, count, value);
+    };
+    auto glUniform4fv = [&](GLint location, GLsizei count, const GLfloat* value)
+    {
+        if (changed(location, value, count * 4 * sizeof(GLfloat))) ::glUniform4fv(location, count, value);
+    };
+    auto glUniformMatrix3fv = [&](GLint location, GLsizei count, GLboolean transpose, const GLfloat* value)
+    {
+        if (changed(location, value, count * 9 * sizeof(GLfloat))) ::glUniformMatrix3fv(location, count, transpose, value);
+    };
+    auto glUniformMatrix4fv = [&](GLint location, GLsizei count, GLboolean transpose, const GLfloat* value)
+    {
+        if (changed(location, value, count * 16 * sizeof(GLfloat))) ::glUniformMatrix4fv(location, count, transpose, value);
+    };
+
 	
 	
 	auto& state = m_fpe_state.state;
@@ -1146,7 +1169,7 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
         		auto& gl_ProjectionMatrix 			= m_fpe_state.matrices.gl_ProjectionMatrix;
         		auto& gl_ModelViewProjectionMatrix = m_fpe_state.matrices.gl_ModelViewProjectionMatrix;
         		
-        		gl_ModelViewProjectionMatrix = gl_ModelViewMatrix * gl_ProjectionMatrix;
+                gl_ModelViewProjectionMatrix = gl_ProjectionMatrix * gl_ModelViewMatrix;
         	}
         	
         	glUniformMatrix4fv(uniform_locations.gl_ModelViewProjectionMatrix,
@@ -1166,7 +1189,7 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
         		gl_NormalMatrix = glm::transpose(glm::inverse(gl_ModelViewMatrix) );
         	}
         	
-        	glUniformMatrix4fv(uniform_locations.gl_NormalMatrix,
+            glUniformMatrix3fv(uniform_locations.gl_NormalMatrix,
         						1,
         						false,
         						glm::value_ptr(m_fpe_state.matrices.gl_NormalMatrix)
@@ -1215,7 +1238,7 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
         		auto& gl_ProjectionMatrix 			= m_fpe_state.matrices.gl_ProjectionMatrix;
         		auto& gl_ModelViewProjectionMatrixInverse = m_fpe_state.matrices.gl_ModelViewProjectionMatrixInverse;
         		
-        		gl_ModelViewProjectionMatrixInverse = glm::inverse(gl_ModelViewMatrix * gl_ProjectionMatrix);
+                gl_ModelViewProjectionMatrixInverse = glm::inverse(gl_ProjectionMatrix * gl_ModelViewMatrix);
         	}
         	
         	glUniformMatrix4fv(uniform_locations.gl_ModelViewProjectionMatrixInverse,
@@ -1230,7 +1253,7 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
         {
         	{
         		auto& gl_ModelViewMatrix 		= m_fpe_state.matrices.gl_ModelViewMatrix;
-        		auto& gl_ModelViewMatrixTranspose = m_fpe_state.matrices.gl_ModelViewMatrixInverse;
+                auto& gl_ModelViewMatrixTranspose = m_fpe_state.matrices.gl_ModelViewMatrixTranspose;
         		
         		gl_ModelViewMatrixTranspose = glm::transpose(gl_ModelViewMatrix);
         	}
@@ -1247,7 +1270,7 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
         {
         	{
         		auto& gl_ProjectionMatrix 			= m_fpe_state.matrices.gl_ProjectionMatrix;
-        		auto& gl_ProjectionMatrixTranspose = m_fpe_state.matrices.gl_ProjectionMatrixInverse;
+                auto& gl_ProjectionMatrixTranspose = m_fpe_state.matrices.gl_ProjectionMatrixTranspose;
         		
         		gl_ProjectionMatrixTranspose = glm::transpose(gl_ProjectionMatrix);
         	}
@@ -1267,7 +1290,7 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
         		auto& gl_ProjectionMatrix 			= m_fpe_state.matrices.gl_ProjectionMatrix;
         		auto& gl_ModelViewProjectionMatrixTranspose = m_fpe_state.matrices.gl_ModelViewProjectionMatrixTranspose;
         		
-        		gl_ModelViewProjectionMatrixTranspose = glm::transpose(gl_ModelViewMatrix * gl_ProjectionMatrix);
+                gl_ModelViewProjectionMatrixTranspose = glm::transpose(gl_ProjectionMatrix * gl_ModelViewMatrix);
         	}
         	
         	glUniformMatrix4fv(uniform_locations.gl_ModelViewProjectionMatrixTranspose,
@@ -1319,7 +1342,7 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
         		auto& gl_ProjectionMatrix 			= m_fpe_state.matrices.gl_ProjectionMatrix;
         		auto& gl_ModelViewProjectionMatrixInverseTranspose = m_fpe_state.matrices.gl_ModelViewProjectionMatrixInverseTranspose;
         		
-        		gl_ModelViewProjectionMatrixInverseTranspose = glm::transpose(glm::inverse(gl_ModelViewMatrix * gl_ProjectionMatrix) );
+                gl_ModelViewProjectionMatrixInverseTranspose = glm::transpose(glm::inverse(gl_ProjectionMatrix * gl_ModelViewMatrix) );
         	}
         	
         	glUniformMatrix4fv(uniform_locations.gl_ModelViewProjectionMatrixInverseTranspose,
@@ -1330,85 +1353,32 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
         }
 	
 	
-    	for (int i = 0;
-    			i < uniform_locations.gl_TextureMatrix.size();
-    			i++)
-    	{
-    		if (state.tex_matrix_enabled[i] == true)
-    		{
-	// gl_TextureMatrix[]
-        		if (uniform_locations.gl_TextureMatrix[i] != UINT_MAX)
-                {
-                	glUniformMatrix4fv(uniform_locations.gl_TextureMatrix[i],
-                						1,
-                						false,
-                						glm::value_ptr(m_fpe_state.matrices.gl_TextureMatrix[i])
-                						);
-                }
-        	
-	// gl_TextureMatrixInverse[]
-        		if (uniform_locations.gl_TextureMatrixInverse[i] != UINT_MAX)
-                {
-                	{
-                		auto& gl_TextureMatrix 		= m_fpe_state.matrices.gl_TextureMatrix[i];
-                		auto& gl_TextureMatrixInverse = m_fpe_state.matrices.gl_TextureMatrixInverse[i];
-                		
-                		gl_TextureMatrixInverse = glm::inverse(gl_TextureMatrix);
-                	}
-                	
-                	glUniformMatrix4fv(uniform_locations.gl_TextureMatrixInverse[i],
-                						1,
-                						false,
-                						glm::value_ptr(m_fpe_state.matrices.gl_TextureMatrixInverse[i])
-                						);
-                }
-        	
-	// gl_TextureMatrixTranspose[]
-        		if (uniform_locations.gl_TextureMatrixTranspose[i] != UINT_MAX)
-                {
-                	{
-                		auto& gl_TextureMatrix 		= m_fpe_state.matrices.gl_TextureMatrix[i];
-                		auto& gl_TextureMatrixTranspose = m_fpe_state.matrices.gl_TextureMatrixTranspose[i];
-                		
-                		gl_TextureMatrixTranspose = glm::transpose(gl_TextureMatrix);
-                	}
-                	
-                	glUniformMatrix4fv(uniform_locations.gl_TextureMatrixTranspose[i],
-                						1,
-                						false,
-                						glm::value_ptr(m_fpe_state.matrices.gl_TextureMatrixTranspose[i])
-                						);
-                }
-        	
-	// gl_TextureMatrixInverseTranspose[]
-        		if (uniform_locations.gl_TextureMatrixInverseTranspose[i] != UINT_MAX)
-                {
-                	{
-                		auto& gl_TextureMatrix 		= m_fpe_state.matrices.gl_TextureMatrix[i];
-                		auto& gl_TextureMatrixInverseTranspose = m_fpe_state.matrices.gl_TextureMatrixInverseTranspose[i];
-                		
-                		gl_TextureMatrixInverseTranspose = glm::transpose(glm::inverse(gl_TextureMatrix) );
-                	}
-                	
-                	glUniformMatrix4fv(uniform_locations.gl_TextureMatrixInverseTranspose[i],
-                						1,
-                						false,
-                						glm::value_ptr(m_fpe_state.matrices.gl_TextureMatrixInverseTranspose[i])
-                						);
-                }
-    		}
-    	}
-	
-	
-	
-	
-	
+    const OpenGL::PostLinkData* link = nullptr;
+    auto upload_texture_matrices = [&](const std::vector<uint32_t>& locations, std::vector<glm::mat4>& matrices, int operation)
+    {
+        if (locations[0] == UINT_MAX) return;
+        if (!link) m_object_managers_ptr->get_program_manager_ptr()->get_program_post_link_data_ptr(in_program, nullptr, &link);
+        const auto count = std::min<size_t>(link->active_uniforms[locations[0]].size, matrices.size());
+        for (size_t i = 0; operation && i < count; ++i)
+        {
+            auto matrix = m_fpe_state.matrices.gl_TextureMatrix[i];
+            if (operation & 1) matrix = glm::inverse(matrix);
+            if (operation & 2) matrix = glm::transpose(matrix);
+            matrices[i] = matrix;
+        }
+        glUniformMatrix4fv(locations[0], count, GL_FALSE, glm::value_ptr(matrices[0]));
+    };
+    upload_texture_matrices(uniform_locations.gl_TextureMatrix, m_fpe_state.matrices.gl_TextureMatrix, 0);
+    upload_texture_matrices(uniform_locations.gl_TextureMatrixInverse, m_fpe_state.matrices.gl_TextureMatrixInverse, 1);
+    upload_texture_matrices(uniform_locations.gl_TextureMatrixTranspose, m_fpe_state.matrices.gl_TextureMatrixTranspose, 2);
+    upload_texture_matrices(uniform_locations.gl_TextureMatrixInverseTranspose, m_fpe_state.matrices.gl_TextureMatrixInverseTranspose, 3);
+
 	// gl_NormalScale
 		if (state.rescale_normal_enabled == true &&
 			uniform_locations.gl_NormalScale != UINT_MAX)
         {
         	glUniform1f(uniform_locations.gl_NormalScale,
-        				m_fpe_state.matrices.gl_NormalScale
+                        1.0f / glm::length(glm::vec3(glm::transpose(glm::inverse(m_fpe_state.matrices.gl_ModelViewMatrix))[2]))
         				);
         }
 		
@@ -1416,8 +1386,7 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
 		
 		
 	// gl_Fog
-    		if (state.fog_enabled == true &&
-    			uniform_locations.gl_Fog.color != UINT_MAX)
+            if (state.fog_enabled)
     		{
     			{
     				m_fpe_state.fog.scale = 1.0f / (m_fpe_state.fog.end - m_fpe_state.fog.start);
@@ -1446,7 +1415,7 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
     	if (state.lighting_enabled == true)
     	{
 	// gl_FrontMaterial
-    		if (uniform_locations.gl_FrontMaterial.emission != UINT_MAX)
+            if (state.lighting_enabled)
     		{
     			glUniform4fv(uniform_locations.gl_FrontMaterial.emission,
     						1,
@@ -1470,7 +1439,7 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
     		}
 	
 	// gl_BackMaterial
-    		if (uniform_locations.gl_BackMaterial.emission != UINT_MAX)
+            if (state.lighting_enabled)
     		{
     			glUniform4fv(uniform_locations.gl_BackMaterial.emission,
     						1,
@@ -1669,28 +1638,20 @@ bool OpenGL::GLCompatibilityManager::update_fpe_uniform_resources(uint32_t in_pr
         				);
         }
 	
-	// gl_TextureEnvColor[]
-    	for (int i = 0;
-    			i < uniform_locations.gl_TextureEnvColor.size();
-    			i++)
-    	{
-    		if (state.texture_unit_enabled[i] == true &&
-    			uniform_locations.gl_TextureEnvColor[i] != UINT_MAX)
-    		{
-    			glUniform4fv(uniform_locations.gl_TextureEnvColor[i],
-    						1,
-    						glm::value_ptr(m_fpe_state.texture_env.texture_env_color[i])
-    						);
-    		}
-		}
-	
+    if (uniform_locations.gl_TextureEnvColor[0] != UINT_MAX)
+    {
+        if (!link) m_object_managers_ptr->get_program_manager_ptr()->get_program_post_link_data_ptr(in_program, nullptr, &link);
+        const auto location = uniform_locations.gl_TextureEnvColor[0];
+        const auto count = std::min<size_t>(link->active_uniforms[location].size, m_fpe_state.texture_env.texture_env_color.size());
+        glUniform4fv(location, count, glm::value_ptr(m_fpe_state.texture_env.texture_env_color[0]));
+    }
+
 	// _gl_TexSampler[]
     	for (int i = 0;
     			i < uniform_locations._gl_TexSampler.size();
     			i++)
     	{
-    		if (state.texture_unit_enabled[i] == true &&
-    			uniform_locations._gl_TexSampler[i] != UINT_MAX)
+            if (uniform_locations._gl_TexSampler[i] != UINT_MAX)
     		{
     			glUniform1i(uniform_locations._gl_TexSampler[i],
     						i
@@ -1718,12 +1679,51 @@ bool OpenGL::GLCompatibilityManager::begin_fpe_vao(uint32_t in_program)
 	
 	auto& program_state = program_iterator->second;
 	auto& attribute_locations = program_state.attribute_locations;
+    m_fpe_vao_bound = program_state.fixed_function;
+    bool cached_arrays = false;
+    const bool list_arrays = m_fpe_vao_bound && m_display_list_vaos != nullptr;
+    if (m_fpe_vao_bound) {
+        auto& vao = list_arrays ? (*m_display_list_vaos)[in_program] : m_fpe_vao;
+        cached_arrays = list_arrays && vao != 0;
+        if (vao == 0) OpenGL::vkglGenVertexArrays(1, &vao);
+        OpenGL::vkglBindVertexArray(vao);
+    }
+    std::unordered_set<GLuint> enabled_attributes;
+    auto glEnableVertexAttribArray = [&](GLuint location) {
+        enabled_attributes.insert(location);
+        if (!m_fpe_vao_bound || list_arrays || m_fpe_enabled_attributes.count(location) == 0)
+            ::glEnableVertexAttribArray(location);
+    };
+    auto glDisableVertexAttribArray = [&](GLuint location) {
+        if (!m_fpe_vao_bound || (!cached_arrays && list_arrays) || (!list_arrays && m_fpe_enabled_attributes.erase(location) != 0))
+            ::glDisableVertexAttribArray(location);
+    };
+
 	
 	
-	auto& vertex_arrays = m_fpe_state.vertex_arrays;
+
+    auto& vertex_arrays = m_fpe_state.vertex_arrays;
+    for (size_t i = 0; i < vertex_arrays.tex_coord_arrays.size(); ++i)
+    {
+        if (!vertex_arrays.tex_coord_arrays[i].enabled && attribute_locations.tex_coords[i] != UINT_MAX)
+        {
+            glDisableVertexAttribArray(attribute_locations.tex_coords[i]);
+            glVertexAttrib4fv(attribute_locations.tex_coords[i], glm::value_ptr(m_fpe_state.current_tex_coords[i]));
+        }
+    }
+    if (!vertex_arrays.normal_array.enabled && attribute_locations.normal != UINT_MAX)
+    {
+        glDisableVertexAttribArray(attribute_locations.normal);
+        glVertexAttrib3fv(attribute_locations.normal, glm::value_ptr(m_fpe_state.current_normal));
+    }
+    if (!vertex_arrays.color_array.enabled && attribute_locations.color != UINT_MAX)
+    {
+        glDisableVertexAttribArray(attribute_locations.color);
+        glVertexAttrib4fv(attribute_locations.color, glm::value_ptr(m_fpe_state.current_color));
+    }
 	
 	
-	{
+    if (!cached_arrays) {
     		const auto previous_current_bound_buffer = m_fpe_state.state.current_bound_buffer;
 		
     		if (vertex_arrays.color_array.enabled == true &&
@@ -1736,9 +1736,10 @@ bool OpenGL::GLCompatibilityManager::begin_fpe_vao(uint32_t in_program)
     			glVertexAttribPointer(attribute_locations.color,
     								vertex_arrays.color_array.size,
     								vertex_arrays.color_array.type,
-    								GL_FALSE,
+                                    vertex_arrays.color_array.type != GL_FLOAT && vertex_arrays.color_array.type != GL_DOUBLE,
     								vertex_arrays.color_array.stride,
-    								vertex_arrays.color_array.pointer);
+                                    vertex_arrays.color_array.bound_buffer != 0 ? vertex_arrays.color_array.pointer
+                                    : reinterpret_cast<const void*>(vertex_arrays.color_array.fpe_offset));
     			
     			glEnableVertexAttribArray(attribute_locations.color);
     		}
@@ -1755,7 +1756,8 @@ bool OpenGL::GLCompatibilityManager::begin_fpe_vao(uint32_t in_program)
     								vertex_arrays.vertex_array.type,
     								GL_FALSE,
     								vertex_arrays.vertex_array.stride,
-    								vertex_arrays.vertex_array.pointer);
+                                    vertex_arrays.vertex_array.bound_buffer != 0 ? vertex_arrays.vertex_array.pointer
+                                    : reinterpret_cast<const void*>(vertex_arrays.vertex_array.fpe_offset));
     			
     			glEnableVertexAttribArray(attribute_locations.vertex);
     		}
@@ -1772,7 +1774,8 @@ bool OpenGL::GLCompatibilityManager::begin_fpe_vao(uint32_t in_program)
     								vertex_arrays.normal_array.type,
     								GL_FALSE,
     								vertex_arrays.normal_array.stride,
-    								vertex_arrays.normal_array.pointer);
+                                    vertex_arrays.normal_array.bound_buffer != 0 ? vertex_arrays.normal_array.pointer
+                                    : reinterpret_cast<const void*>(vertex_arrays.normal_array.fpe_offset));
     			
     			glEnableVertexAttribArray(attribute_locations.normal);
     		}
@@ -1789,7 +1792,8 @@ bool OpenGL::GLCompatibilityManager::begin_fpe_vao(uint32_t in_program)
     								vertex_arrays.fog_coord_array.type,
     								GL_FALSE,
     								vertex_arrays.fog_coord_array.stride,
-    								vertex_arrays.fog_coord_array.pointer);
+                                    vertex_arrays.fog_coord_array.bound_buffer != 0 ? vertex_arrays.fog_coord_array.pointer
+                                    : reinterpret_cast<const void*>(vertex_arrays.fog_coord_array.fpe_offset));
     			
     			glEnableVertexAttribArray(attribute_locations.fog_coord);
     		}
@@ -1806,7 +1810,8 @@ bool OpenGL::GLCompatibilityManager::begin_fpe_vao(uint32_t in_program)
     								vertex_arrays.secondary_color_array.type,
     								GL_FALSE,
     								vertex_arrays.secondary_color_array.stride,
-    								vertex_arrays.secondary_color_array.pointer);
+                                    vertex_arrays.secondary_color_array.bound_buffer != 0 ? vertex_arrays.secondary_color_array.pointer
+                                    : reinterpret_cast<const void*>(vertex_arrays.secondary_color_array.fpe_offset));
     			
     			glEnableVertexAttribArray(attribute_locations.secondary_color);
     		}
@@ -1827,7 +1832,8 @@ bool OpenGL::GLCompatibilityManager::begin_fpe_vao(uint32_t in_program)
     								vertex_arrays.tex_coord_arrays[i].type,
     								GL_FALSE,
     								vertex_arrays.tex_coord_arrays[i].stride,
-    								vertex_arrays.tex_coord_arrays[i].pointer);
+                                    vertex_arrays.tex_coord_arrays[i].bound_buffer != 0 ? vertex_arrays.tex_coord_arrays[i].pointer
+                                    : reinterpret_cast<const void*>(vertex_arrays.tex_coord_arrays[i].fpe_offset));
     			
     			glEnableVertexAttribArray(attribute_locations.tex_coords[i]);
     		}
@@ -1838,6 +1844,11 @@ bool OpenGL::GLCompatibilityManager::begin_fpe_vao(uint32_t in_program)
 	}
 	
 	
+    if (m_fpe_vao_bound && !list_arrays) {
+        for (auto location : m_fpe_enabled_attributes)
+            if (enabled_attributes.count(location) == 0) ::glDisableVertexAttribArray(location);
+        m_fpe_enabled_attributes = std::move(enabled_attributes);
+    }
 	result = true;
 	return result;
 }
@@ -1845,6 +1856,12 @@ bool OpenGL::GLCompatibilityManager::begin_fpe_vao(uint32_t in_program)
 bool OpenGL::GLCompatibilityManager::end_fpe_vao(uint32_t in_program)
 {
     FUN_ENTRY(DEBUG_DEPTH);
+    if (m_fpe_vao_bound) {
+        OpenGL::vkglBindVertexArray(m_fpe_state.state.current_bound_vao);
+        m_fpe_vao_bound = false;
+        return true;
+    }
+
     
 	bool result = false;
 	
@@ -2012,6 +2029,7 @@ bool OpenGL::GLCompatibilityManager::create_program_state(uint32_t in_program)
 	
 	
 	
+
 	//// Uniforms
 	{
 	
@@ -2126,68 +2144,28 @@ bool OpenGL::GLCompatibilityManager::create_program_state(uint32_t in_program)
 	{
 		uniform_locations.gl_TextureMatrix.at(0) = active_uniform_by_name_map.find(std::string("gl_TextureMatrix") ) != active_uniform_by_name_map.end() ?
 													active_uniform_by_name_map.at(std::string("gl_TextureMatrix") )->index : UINT_MAX;
-		auto start_index = uniform_locations.gl_TextureMatrix.at(0);
-		if (start_index != UINT_MAX)
-		{
-			auto size = active_uniforms.at(start_index).size;
-			for (int i = 0;
-					i < size && i < uniform_locations.gl_TextureMatrix.size();
-					i++)
-			{
-				uniform_locations.gl_TextureMatrix.at(i) = start_index + i;
-			}
-		}
+
 	}
 	
 	// gl_TextureMatrixInverse[]
 	{
 		uniform_locations.gl_TextureMatrixInverse.at(0) = active_uniform_by_name_map.find(std::string("gl_TextureMatrixInverse") ) != active_uniform_by_name_map.end() ?
 													active_uniform_by_name_map.at(std::string("gl_TextureMatrixInverse") )->index : UINT_MAX;
-		auto start_index = uniform_locations.gl_TextureMatrixInverse.at(0);
-		if (start_index != UINT_MAX)
-		{
-			auto size = active_uniforms.at(start_index).size;
-			for (int i = 0;
-					i < size && i < uniform_locations.gl_TextureMatrixInverse.size();
-					i++)
-			{
-				uniform_locations.gl_TextureMatrixInverse.at(i) = start_index + i;
-			}
-		}
+
 	}
 	
 	// gl_TextureMatrixTranspose[]
 	{
 		uniform_locations.gl_TextureMatrixTranspose.at(0) = active_uniform_by_name_map.find(std::string("gl_TextureMatrixTranspose") ) != active_uniform_by_name_map.end() ?
 													active_uniform_by_name_map.at(std::string("gl_TextureMatrixTranspose") )->index : UINT_MAX;
-		auto start_index = uniform_locations.gl_TextureMatrixTranspose.at(0);
-		if (start_index != UINT_MAX)
-		{
-			auto size = active_uniforms.at(start_index).size;
-			for (int i = 0;
-					i < size && i < uniform_locations.gl_TextureMatrixTranspose.size();
-					i++)
-			{
-				uniform_locations.gl_TextureMatrixTranspose.at(i) = start_index + i;
-			}
-		}
+
 	}
 	
 	// gl_TextureMatrixInverseTranspose[]
 	{
 		uniform_locations.gl_TextureMatrixInverseTranspose.at(0) = active_uniform_by_name_map.find(std::string("gl_TextureMatrixInverseTranspose") ) != active_uniform_by_name_map.end() ?
 													active_uniform_by_name_map.at(std::string("gl_TextureMatrixInverseTranspose") )->index : UINT_MAX;
-		auto start_index = uniform_locations.gl_TextureMatrixInverseTranspose.at(0);
-		if (start_index != UINT_MAX)
-		{
-			auto size = active_uniforms.at(start_index).size;
-			for (int i = 0;
-					i < size && i < uniform_locations.gl_TextureMatrixInverseTranspose.size();
-					i++)
-			{
-				uniform_locations.gl_TextureMatrixInverseTranspose.at(i) = start_index + i;
-			}
-		}
+
 	}
 	
 	
@@ -2271,35 +2249,17 @@ bool OpenGL::GLCompatibilityManager::create_program_state(uint32_t in_program)
 	{
 		uniform_locations.gl_TextureEnvColor.at(0) = active_uniform_by_name_map.find(std::string("gl_TextureEnvColor") ) != active_uniform_by_name_map.end() ?
 													active_uniform_by_name_map.at(std::string("gl_TextureEnvColor") )->index : UINT_MAX;
-		auto start_index = uniform_locations.gl_TextureEnvColor.at(0);
-		if (start_index != UINT_MAX)
-		{
-			auto size = active_uniforms.at(start_index).size;
-			for (int i = 0;
-					i < size && i < uniform_locations.gl_TextureEnvColor.size();
-					i++)
-			{
-				uniform_locations.gl_TextureEnvColor.at(i) = start_index + i;
-			}
-		}
+
 	}
 	
-	// _gl_TexSampler[]
-	{
-		uniform_locations._gl_TexSampler.at(0) = active_uniform_by_name_map.find(std::string("_gl_TexSampler") ) != active_uniform_by_name_map.end() ?
-													active_uniform_by_name_map.at(std::string("_gl_TexSampler") )->index : UINT_MAX;
-		auto start_index = uniform_locations._gl_TexSampler.at(0);
-		if (start_index != UINT_MAX)
-		{
-			auto size = active_uniforms.at(start_index).size;
-			for (int i = 0;
-					i < size && i < uniform_locations._gl_TexSampler.size();
-					i++)
-			{
-				uniform_locations._gl_TexSampler.at(i) = start_index + i;
-			}
-		}
-	}
+    for (int i = 0; i < max_tex_coords; ++i)
+    {
+        const auto name = string_format("_gl_TexSampler%d", i);
+        const auto uniform = active_uniform_by_name_map.find(name);
+        if (uniform != active_uniform_by_name_map.end())
+            uniform_locations._gl_TexSampler[i] = uniform->second->index;
+    }
+
 	
 	
 	}
@@ -2322,29 +2282,6 @@ bool OpenGL::GLCompatibilityManager::delete_program_state(uint32_t in_program)
 	bool result = false;
 	
 	m_program_id_to_program_state_map.erase(in_program);
-	
-	result = true;
-	return result;
-}
-
-bool OpenGL::GLCompatibilityManager::init_fpe_state(void)
-{
-    FUN_ENTRY(DEBUG_DEPTH);
-    
-	bool result = false;
-	
-	GLint max_lights = 0;
-	GLint max_tex_coords = 0;
-	
-	glGetIntegerv(GL_MAX_LIGHTS, &max_lights);
-	glGetIntegerv(GL_MAX_TEXTURE_COORDS, &max_tex_coords);
-	
-	vkgl_assert(max_lights != 0);
-	vkgl_assert(max_tex_coords != 0);
-	
-	m_fpe_state = OpenGL::FpeState(max_lights,
-										max_tex_coords);
-	
 	
 	result = true;
 	return result;
@@ -2422,7 +2359,10 @@ std::string string_format(const std::string fmt_str, ...)
     while (true) {
         str.resize(str_len);
 
-        const int final_n = vsnprintf(const_cast<char *>(str.data()), str_len, fmt_str.c_str(), ap);
+        va_list copy;
+        va_copy(copy, ap);
+        const int final_n = vsnprintf(const_cast<char *>(str.data()), str_len, fmt_str.c_str(), copy);
+        va_end(copy);
 
         if (final_n < 0 || final_n >= int(str_len))
             str_len += (std::abs)(final_n - int(str_len) + 1);
@@ -2435,4 +2375,267 @@ std::string string_format(const std::string fmt_str, ...)
     va_end(ap);
 
     return str;
+}
+
+GLuint OpenGL::GLCompatibilityManager::allocate_lists(GLsizei range)
+{
+    if (range <= 0) return 0;
+    GLuint first = 1;
+    for (const auto& entry : m_display_lists)
+    {
+        if (entry.first < first) continue;
+        if (static_cast<uint64_t>(entry.first) - first >= static_cast<uint32_t>(range)) break;
+        if (entry.first == UINT32_MAX) return 0;
+        first = entry.first + 1;
+    }
+    if (static_cast<uint64_t>(first) + range - 1 > UINT32_MAX) return 0;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(range); ++i)
+        m_display_lists.emplace(first + i, nullptr);
+    return first;
+}
+
+void OpenGL::GLCompatibilityManager::delete_lists(GLuint first, GLsizei range)
+{
+    if (range <= 0) return;
+    const uint64_t end = static_cast<uint64_t>(first) + range;
+    auto it = m_display_lists.lower_bound(first);
+    while (it != m_display_lists.end() && it->first < end) it = m_display_lists.erase(it);
+}
+
+bool OpenGL::GLCompatibilityManager::is_list(GLuint list) const
+{
+    const auto it = m_display_lists.find(list);
+    return it != m_display_lists.end() && it->second != nullptr;
+}
+
+bool OpenGL::GLCompatibilityManager::begin_list(GLuint list, GLenum mode)
+{
+    if (list == 0 || m_compiling_list || (mode != GL_COMPILE && mode != GL_COMPILE_AND_EXECUTE)) return false;
+    m_compiling_list = std::make_shared<DisplayList>();
+    m_compiling_list_id = list;
+    m_list_mode = mode;
+    return true;
+}
+
+bool OpenGL::GLCompatibilityManager::end_list()
+{
+    if (!m_compiling_list) return false;
+    m_display_lists[m_compiling_list_id] = std::move(m_compiling_list);
+    m_compiling_list_id = 0;
+    return true;
+}
+
+bool OpenGL::GLCompatibilityManager::is_compiling_list() const
+{
+    return m_compiling_list != nullptr && m_list_depth == 0;
+}
+
+bool OpenGL::GLCompatibilityManager::record_command(std::function<void()> command)
+{
+    if (!is_compiling_list()) return false;
+    m_compiling_list->push_back(std::move(command));
+    return m_list_mode == GL_COMPILE;
+}
+
+void OpenGL::GLCompatibilityManager::call_list(GLuint list)
+{
+    const auto it = m_display_lists.find(list);
+    if (it == m_display_lists.end() || !it->second || m_list_depth >= 64) return;
+    const auto commands = it->second;
+    ++m_list_depth;
+    for (const auto& command : *commands) command();
+    --m_list_depth;
+}
+
+bool OpenGL::GLCompatibilityManager::record_draw_arrays(GLenum mode, GLint first, GLsizei count)
+{
+    if (!is_compiling_list()) return false;
+    if (first < 0 || count <= 0) return m_list_mode == GL_COMPILE;
+    struct CapturedArrays
+    {
+        FpeState::FpeVertexArrays arrays;
+        std::vector<std::vector<uint8_t>> data;
+        std::vector<GLuint> buffers;
+        std::unordered_map<GLuint, GLuint> vaos;
+        ~CapturedArrays()
+        {
+            for (const auto& entry : vaos) OpenGL::vkglDeleteVertexArrays(1, &entry.second);
+            if (!buffers.empty()) glDeleteBuffers(static_cast<GLsizei>(buffers.size()), buffers.data());
+        }
+    };
+    const auto previous_buffer = m_fpe_state.state.current_bound_buffer;
+    auto captured = std::make_shared<CapturedArrays>();
+    captured->arrays = m_fpe_state.vertex_arrays;
+    for (uint32_t i = 0; i < 7 + m_fpe_state.vertex_arrays.tex_coord_arrays.size(); ++i)
+    {
+        const auto* array = get_fpe_client_array_ptr(i);
+        if (!array->enabled) continue;
+        const size_t element_size = array->size * Utils::get_n_bytes_for_vertex_attribute_array_type(
+            Utils::get_vertex_attribute_array_type_for_gl_enum(array->type));
+        const size_t stride = array->stride == 0 ? element_size : array->stride;
+        const size_t bytes = (static_cast<size_t>(count) - 1) * stride + element_size;
+        captured->data.emplace_back(bytes);
+        const auto offset = reinterpret_cast<uintptr_t>(array->pointer) + static_cast<size_t>(first) * stride;
+        if (array->bound_buffer != 0)
+        {
+            glBindBuffer(GL_ARRAY_BUFFER, array->bound_buffer);
+            glGetBufferSubData(GL_ARRAY_BUFFER, offset, bytes, captured->data.back().data());
+        }
+        else
+        {
+            std::memcpy(captured->data.back().data(), reinterpret_cast<const void*>(offset), bytes);
+        }
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, previous_buffer);
+    auto saved_arrays = std::move(m_fpe_state.vertex_arrays);
+    m_fpe_state.vertex_arrays = captured->arrays;
+    size_t data_index = 0;
+    for (uint32_t i = 0; i < 7 + m_fpe_state.vertex_arrays.tex_coord_arrays.size(); ++i)
+    {
+        auto* array = get_fpe_client_array_ptr(i);
+        if (!array->enabled) continue;
+        array->bound_buffer = 0;
+        array->pointer = captured->data[data_index++].data();
+    }
+    captured->arrays = std::move(m_fpe_state.vertex_arrays);
+    m_fpe_state.vertex_arrays = std::move(saved_arrays);
+    return record_command([this, captured, mode, count]()
+    {
+        auto saved = std::move(m_fpe_state.vertex_arrays);
+        m_fpe_state.vertex_arrays = captured->arrays;
+        if (captured->buffers.empty())
+        {
+            const auto previous = m_fpe_state.state.current_bound_buffer;
+            size_t data_index = 0;
+            for (uint32_t i = 0; i < 7 + m_fpe_state.vertex_arrays.tex_coord_arrays.size(); ++i)
+            {
+                auto* array = get_fpe_client_array_ptr(i);
+                if (!array->enabled) continue;
+                GLuint buffer = 0;
+                glGenBuffers(1, &buffer);
+                captured->buffers.push_back(buffer);
+                glBindBuffer(GL_ARRAY_BUFFER, buffer);
+                const auto& bytes = captured->data[data_index++];
+                glBufferData(GL_ARRAY_BUFFER, bytes.size(), bytes.data(), GL_STATIC_DRAW);
+                array->bound_buffer = buffer;
+                array->pointer = nullptr;
+            }
+            glBindBuffer(GL_ARRAY_BUFFER, previous);
+            captured->arrays = m_fpe_state.vertex_arrays;
+            captured->data.clear();
+        }
+        auto* previous_vaos = m_display_list_vaos;
+        m_display_list_vaos = &captured->vaos;
+        glDrawArrays(mode, 0, count);
+        m_display_list_vaos = previous_vaos;
+        m_fpe_state.vertex_arrays = std::move(saved);
+    });
+}
+
+void OpenGL::GLCompatibilityManager::push_matrix()
+{
+    auto* matrix = m_fpe_state.state.current_bound_matrix_ptr;
+    m_matrix_stacks[matrix].push_back(*matrix);
+}
+
+bool OpenGL::GLCompatibilityManager::pop_matrix()
+{
+    auto* matrix = m_fpe_state.state.current_bound_matrix_ptr;
+    auto& stack = m_matrix_stacks[matrix];
+    if (stack.empty()) return false;
+    *matrix = stack.back();
+    stack.pop_back();
+    return true;
+}
+
+void OpenGL::GLCompatibilityManager::draw_quad_arrays(GLint first, GLsizei count)
+{
+    if (count < 4) return;
+    GLint previous = 0;
+    if (!m_fpe_vao_bound) glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &previous);
+    if (m_fpe_quad_buffer == 0) glGenBuffers(1, &m_fpe_quad_buffer);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_fpe_quad_buffer);
+    if (count > m_fpe_quad_vertices)
+    {
+        const auto vertices = static_cast<GLsizei>(std::min<int64_t>(
+            std::max<int64_t>(count, std::max<int64_t>(4096, m_fpe_quad_vertices * int64_t(2))),
+            INT_MAX / 6 * 4));
+        std::vector<GLuint> indices;
+        indices.reserve(static_cast<size_t>(vertices / 4) * 6);
+        for (GLsizei i = 0; i + 3 < vertices; i += 4)
+            indices.insert(indices.end(), {GLuint(i), GLuint(i + 1), GLuint(i + 2), GLuint(i), GLuint(i + 2), GLuint(i + 3)});
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(GLuint), indices.data(), GL_STATIC_DRAW);
+        m_fpe_quad_vertices = vertices;
+    }
+    OpenGL::vkglDrawElementsBaseVertex(GL_TRIANGLES, count / 4 * 6, GL_UNSIGNED_INT, nullptr, first);
+    if (!m_fpe_vao_bound) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, previous);
+}
+
+bool OpenGL::GLCompatibilityManager::begin_immediate(GLenum mode)
+{
+    if (m_in_begin) return false;
+    m_in_begin = true;
+    m_immediate_mode = mode;
+    m_immediate_vertices.clear();
+    return true;
+}
+
+void OpenGL::GLCompatibilityManager::immediate_vertex(const glm::vec4& vertex)
+{
+    if (!m_in_begin) return;
+    m_immediate_vertices.push_back({vertex, m_fpe_state.current_color, m_fpe_state.current_normal,
+                                    m_fpe_state.current_tex_coords});
+}
+
+bool OpenGL::GLCompatibilityManager::end_immediate()
+{
+    if (!m_in_begin) return false;
+    m_in_begin = false;
+    if (m_immediate_vertices.empty()) return true;
+    auto saved = std::move(m_fpe_state.vertex_arrays);
+    m_fpe_state.vertex_arrays = FpeState::FpeVertexArrays();
+    auto& arrays = m_fpe_state.vertex_arrays;
+    const auto* vertex = m_immediate_vertices.data();
+    auto set_array = [](FpeState::FpeVertexArrays::FpeClientArray& array, GLint size, const void* pointer)
+    {
+        array.enabled = true;
+        array.size = size;
+        array.type = GL_FLOAT;
+        array.stride = sizeof(ImmediateVertex);
+        array.pointer = pointer;
+    };
+    set_array(arrays.vertex_array, 4, &vertex->position);
+    set_array(arrays.color_array, 4, &vertex->color);
+    set_array(arrays.normal_array, 3, &vertex->normal);
+    arrays.tex_coord_arrays.resize(saved.tex_coord_arrays.size());
+    for (size_t i = 0; i < arrays.tex_coord_arrays.size(); ++i)
+        set_array(arrays.tex_coord_arrays[i], 4, &vertex->tex_coords[i]);
+    ++m_list_depth;
+    glDrawArrays(m_immediate_mode, 0, static_cast<GLsizei>(m_immediate_vertices.size()));
+    --m_list_depth;
+    m_fpe_state.vertex_arrays = std::move(saved);
+    return true;
+}
+
+bool OpenGL::GLCompatibilityManager::get_parameter(GLenum name, GLdouble* values, uint32_t& count) const
+{
+    const GLfloat* data = nullptr;
+    count = 1;
+    switch (name)
+    {
+        case GL_MODELVIEW_MATRIX: data = glm::value_ptr(m_fpe_state.matrices.gl_ModelViewMatrix); count = 16; break;
+        case GL_PROJECTION_MATRIX: data = glm::value_ptr(m_fpe_state.matrices.gl_ProjectionMatrix); count = 16; break;
+        case GL_TEXTURE_MATRIX: data = glm::value_ptr(m_fpe_state.matrices.gl_TextureMatrix[m_fpe_state.state.current_active_texture_unit]); count = 16; break;
+        case GL_CURRENT_COLOR: data = glm::value_ptr(m_fpe_state.current_color); count = 4; break;
+        case GL_CURRENT_NORMAL: data = glm::value_ptr(m_fpe_state.current_normal); count = 3; break;
+        case GL_CURRENT_TEXTURE_COORDS: data = glm::value_ptr(m_fpe_state.current_tex_coords[m_fpe_state.state.current_active_texture_unit]); count = 4; break;
+        case GL_SHADE_MODEL: values[0] = shade_model; return true;
+        case GL_MATRIX_MODE:
+            values[0] = m_fpe_state.state.current_bound_matrix_ptr == &m_fpe_state.matrices.gl_ModelViewMatrix ? GL_MODELVIEW :
+                m_fpe_state.state.current_bound_matrix_ptr == &m_fpe_state.matrices.gl_ProjectionMatrix ? GL_PROJECTION : GL_TEXTURE;
+            return true;
+        default: return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) values[i] = data[i];
+    return true;
 }

@@ -176,7 +176,8 @@ bool OpenGL::GLVAOManager::get_element_array_buffer_binding(const uint32_t&     
 
         vkgl_assert(get_general_object_props_ptr(in_vao_id)->status == Status::Alive);
 
-        *out_result_ptr = vao_props_ptr->vao_ptr->element_array_buffer_binding_ptr->clone();
+        const auto& binding = vao_props_ptr->vao_ptr->element_array_buffer_binding_ptr;
+        *out_result_ptr = binding ? binding->clone() : GLBufferReferenceUniquePtr();
     }
 
     result = true;

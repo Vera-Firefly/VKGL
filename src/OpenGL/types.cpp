@@ -44,9 +44,9 @@ OpenGL::FpeState::FpeState(uint32_t in_max_lights,
             //
             // Matrix state. p. 31, 32, 37, 39, 40.
             //
-                matrices.gl_ModelViewMatrix = glm::mat4();
-                matrices.gl_ProjectionMatrix = glm::mat4();
-                matrices.gl_ModelViewProjectionMatrix = glm::mat4();
+                matrices.gl_ModelViewMatrix = glm::mat4(1.0f);
+                matrices.gl_ProjectionMatrix = glm::mat4(1.0f);
+                matrices.gl_ModelViewProjectionMatrix = glm::mat4(1.0f);
     
                 //
                 // Normal scaling p. 39.
@@ -59,32 +59,32 @@ OpenGL::FpeState::FpeState(uint32_t in_max_lights,
                 //
                 matrices.gl_NormalMatrix = glm::mat3();
     
-                matrices.gl_ModelViewMatrixInverse = glm::mat4();
-                matrices.gl_ProjectionMatrixInverse = glm::mat4();
-                matrices.gl_ModelViewProjectionMatrixInverse = glm::mat4();
+                matrices.gl_ModelViewMatrixInverse = glm::mat4(1.0f);
+                matrices.gl_ProjectionMatrixInverse = glm::mat4(1.0f);
+                matrices.gl_ModelViewProjectionMatrixInverse = glm::mat4(1.0f);
     
-                matrices.gl_ModelViewMatrixTranspose = glm::mat4();
-                matrices.gl_ProjectionMatrixTranspose = glm::mat4();
-                matrices.gl_ModelViewProjectionMatrixTranspose = glm::mat4();
+                matrices.gl_ModelViewMatrixTranspose = glm::mat4(1.0f);
+                matrices.gl_ProjectionMatrixTranspose = glm::mat4(1.0f);
+                matrices.gl_ModelViewProjectionMatrixTranspose = glm::mat4(1.0f);
     
-                matrices.gl_ModelViewMatrixInverseTranspose = glm::mat4();
-                matrices.gl_ProjectionMatrixInverseTranspose = glm::mat4();
-                matrices.gl_ModelViewProjectionMatrixInverseTranspose = glm::mat4();
+                matrices.gl_ModelViewMatrixInverseTranspose = glm::mat4(1.0f);
+                matrices.gl_ProjectionMatrixInverseTranspose = glm::mat4(1.0f);
+                matrices.gl_ModelViewProjectionMatrixInverseTranspose = glm::mat4(1.0f);
     
                 //
                 // Matrix state. p. 31, 32, 37, 39, 40.
                 //
-                              matrices.gl_TextureMatrix.resize(in_max_tex_coords, glm::mat4() );
+                              matrices.gl_TextureMatrix.resize(in_max_tex_coords, glm::mat4(1.0f) );
     
                 //
                 // Derived matrix state that provides inverse and transposed versions
                 // of the matrices above.
                 //
-                              matrices.gl_TextureMatrixInverse.resize(in_max_tex_coords, glm::mat4() );
+                              matrices.gl_TextureMatrixInverse.resize(in_max_tex_coords, glm::mat4(1.0f) );
     
-                              matrices.gl_TextureMatrixTranspose.resize(in_max_tex_coords, glm::mat4() );
+                              matrices.gl_TextureMatrixTranspose.resize(in_max_tex_coords, glm::mat4(1.0f) );
     
-                              matrices.gl_TextureMatrixInverseTranspose.resize(in_max_tex_coords, glm::mat4() );
+                              matrices.gl_TextureMatrixInverseTranspose.resize(in_max_tex_coords, glm::mat4(1.0f) );
     	}
     	
     	{
@@ -172,6 +172,7 @@ OpenGL::FpeState::FpeState(uint32_t in_max_lights,
     	
     	{
     		texture_env.texture_env_mode.resize(in_max_tex_coords, GL_MODULATE);
+            texture_env.combine.resize(in_max_tex_coords);
     		texture_env.texture_env_color.resize(in_max_tex_coords, glm::vec4(0.0f) );
     	}
     	

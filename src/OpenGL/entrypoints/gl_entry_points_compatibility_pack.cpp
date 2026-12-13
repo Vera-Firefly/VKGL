@@ -30,6 +30,37 @@ inline void SET_GL_ERROR(OpenGL::IContextObjectManagers* in_context_ptr,
 }
 
 
+static OpenGL::GLCompatibilityManager* compatibility_manager()
+{
+    GET_CONTEXT(context)
+    OpenGL::IContextObjectManagers* managers = context;
+    return managers->get_compatibility_manager_ptr();
+}
+
+#define RECORD_COMPAT_COMMAND(...) \
+    if (compatibility_manager()->is_compiling_list() && \
+        compatibility_manager()->record_command([=]() { __VA_ARGS__; })) return;
+
+template<typename T>
+static bool get_compatibility_parameter(GLenum name, T* values)
+{
+    GLdouble data[16];
+    uint32_t count = 0;
+    if (!compatibility_manager()->get_parameter(name, data, count)) return false;
+    for (uint32_t i = 0; i < count; ++i) values[i] = static_cast<T>(data[i]);
+    return true;
+}
+
+template<>
+bool get_compatibility_parameter<GLboolean>(GLenum name, GLboolean* values)
+{
+    GLdouble data[16];
+    uint32_t count = 0;
+    if (!compatibility_manager()->get_parameter(name, data, count)) return false;
+    for (uint32_t i = 0; i < count; ++i) values[i] = data[i] != 0.0 ? GL_TRUE : GL_FALSE;
+    return true;
+}
+
 // Compatibility API
 
 /*
@@ -46,6 +77,7 @@ void glClearIndex( GLfloat c ){
 }
 
 void glAlphaFunc( GLenum func, GLclampf ref ){
+    RECORD_COMPAT_COMMAND(glAlphaFunc(func, ref))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
     //NOT_IMPLEMENTED
     
@@ -304,6 +336,7 @@ void glAccum( GLenum op, GLfloat value ){
  */
 
 void glMatrixMode( GLenum mode ){
+    RECORD_COMPAT_COMMAND(glMatrixMode(mode))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
     //NOT_IMPLEMENTED
     
@@ -333,9 +366,9 @@ void glMatrixMode( GLenum mode ){
     	}
     	case GL_TEXTURE:
     	{
-    		*current_matrix_ptr_ptr = &fpe_state_ptr->matrices.gl_TextureMatrix.at(fpe_state_ptr->state.current_client_active_texture_unit);
+            *current_matrix_ptr_ptr = &fpe_state_ptr->matrices.gl_TextureMatrix.at(fpe_state_ptr->state.current_active_texture_unit);
     		
-    		fpe_state_ptr->state.tex_matrix_enabled.at(fpe_state_ptr->state.current_client_active_texture_unit) = true;
+            fpe_state_ptr->state.tex_matrix_enabled.at(fpe_state_ptr->state.current_active_texture_unit) = true;
     		
     		break;
     	}
@@ -354,6 +387,7 @@ void glMatrixMode( GLenum mode ){
 }
 
 void glOrtho( GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble near_val, GLdouble far_val ){
+    RECORD_COMPAT_COMMAND(glOrtho(left, right, bottom, top, near_val, far_val))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
     //NOT_IMPLEMENTED
     
@@ -367,11 +401,12 @@ void glOrtho( GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdo
     
     glm::mat4 mat4 = glm::ortho(left, right, bottom, top, near_val, far_val);
     
-    *fpe_state_ptr->state.current_bound_matrix_ptr = mat4;
+    *fpe_state_ptr->state.current_bound_matrix_ptr *= mat4;
 
 }
 
 void glFrustum( GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble near_val, GLdouble far_val ){
+    RECORD_COMPAT_COMMAND(glFrustum(left, right, bottom, top, near_val, far_val))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
     //NOT_IMPLEMENTED
 
@@ -385,25 +420,26 @@ void glFrustum( GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GL
     
     glm::mat4 mat4 = glm::frustum(left, right, bottom, top, near_val, far_val);
     
-    *fpe_state_ptr->state.current_bound_matrix_ptr = mat4;
+    *fpe_state_ptr->state.current_bound_matrix_ptr *= mat4;
 
 }
 
 void glPushMatrix( void ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    RECORD_COMPAT_COMMAND(glPushMatrix())
+    compatibility_manager()->push_matrix();
 }
 
 void glPopMatrix( void ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    RECORD_COMPAT_COMMAND(glPopMatrix())
+    if (!compatibility_manager()->pop_matrix())
+    {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, GL_STACK_UNDERFLOW);
+    }
 }
 
 void glLoadIdentity( void ){
+    RECORD_COMPAT_COMMAND(glLoadIdentity())
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
     //NOT_IMPLEMENTED
     
@@ -415,7 +451,7 @@ void glLoadIdentity( void ){
     
     auto fpe_state_ptr		= fpe_manager_ptr->get_fpe_state();
     
-    *fpe_state_ptr->state.current_bound_matrix_ptr = glm::mat4();
+    *fpe_state_ptr->state.current_bound_matrix_ptr = glm::mat4(1.0f);
 
 }
 
@@ -436,6 +472,9 @@ void glLoadMatrixd( const GLdouble *m ){
 }
 
 void glLoadMatrixf( const GLfloat *m ){
+    const std::array<GLfloat, 16> matrix = {m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+                                            m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]};
+    RECORD_COMPAT_COMMAND(glLoadMatrixf(matrix.data()))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
     //NOT_IMPLEMENTED
     
@@ -471,6 +510,9 @@ void glMultMatrixd( const GLdouble *m ){
 }
 
 void glMultMatrixf( const GLfloat *m ){
+    const std::array<GLfloat, 16> matrix = {m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+                                            m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]};
+    RECORD_COMPAT_COMMAND(glMultMatrixf(matrix.data()))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
     //NOT_IMPLEMENTED
     
@@ -500,6 +542,7 @@ void glRotated( GLdouble angle, GLdouble x, GLdouble y, GLdouble z ){
 }
 
 void glRotatef( GLfloat angle, GLfloat x, GLfloat y, GLfloat z ){
+    RECORD_COMPAT_COMMAND(glRotatef(angle, x, y, z))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
     //NOT_IMPLEMENTED
     
@@ -513,7 +556,7 @@ void glRotatef( GLfloat angle, GLfloat x, GLfloat y, GLfloat z ){
     
     glm::mat4 mat4 = *fpe_state_ptr->state.current_bound_matrix_ptr;
     
-    *fpe_state_ptr->state.current_bound_matrix_ptr = glm::rotate(mat4, angle, glm::vec3(x, y, x) );
+    *fpe_state_ptr->state.current_bound_matrix_ptr = glm::rotate(mat4, glm::radians(angle), glm::vec3(x, y, z) );
 
 }
 
@@ -526,6 +569,7 @@ void glScaled( GLdouble x, GLdouble y, GLdouble z ){
 }
 
 void glScalef( GLfloat x, GLfloat y, GLfloat z ){
+    RECORD_COMPAT_COMMAND(glScalef(x, y, z))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
     //NOT_IMPLEMENTED
     
@@ -539,7 +583,7 @@ void glScalef( GLfloat x, GLfloat y, GLfloat z ){
     
     glm::mat4 mat4 = *fpe_state_ptr->state.current_bound_matrix_ptr;
     
-    *fpe_state_ptr->state.current_bound_matrix_ptr = glm::scale(mat4, glm::vec3(x, y, x) );
+    *fpe_state_ptr->state.current_bound_matrix_ptr = glm::scale(mat4, glm::vec3(x, y, z) );
 
 }
 
@@ -552,6 +596,7 @@ void glTranslated( GLdouble x, GLdouble y, GLdouble z ){
 }
 
 void glTranslatef( GLfloat x, GLfloat y, GLfloat z ){
+    RECORD_COMPAT_COMMAND(glTranslatef(x, y, z))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
     //NOT_IMPLEMENTED
     
@@ -565,7 +610,7 @@ void glTranslatef( GLfloat x, GLfloat y, GLfloat z ){
     
     glm::mat4 mat4 = *fpe_state_ptr->state.current_bound_matrix_ptr;
     
-    *fpe_state_ptr->state.current_bound_matrix_ptr = glm::translate(mat4, glm::vec3(x, y, x) );
+    *fpe_state_ptr->state.current_bound_matrix_ptr = glm::translate(mat4, glm::vec3(x, y, z) );
 
 }
 
@@ -576,59 +621,82 @@ void glTranslatef( GLfloat x, GLfloat y, GLfloat z ){
  */
 
 GLboolean glIsList( GLuint list ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-    return GL_FALSE;
+    return compatibility_manager()->is_list(list) ? GL_TRUE : GL_FALSE;
 }
 
 void glDeleteLists( GLuint list, GLsizei range ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    compatibility_manager()->delete_lists(list, range);
 }
 
 GLuint glGenLists( GLsizei range ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-    return 0;
+    return compatibility_manager()->allocate_lists(range);
 }
 
 void glNewList( GLuint list, GLenum mode ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    if (!compatibility_manager()->begin_list(list, mode))
+    {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, list == 0 ? GL_INVALID_VALUE :
+            (mode != GL_COMPILE && mode != GL_COMPILE_AND_EXECUTE ? GL_INVALID_ENUM : GL_INVALID_OPERATION));
+    }
 }
 
 void glEndList( void ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    if (!compatibility_manager()->end_list())
+    {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, GL_INVALID_OPERATION);
+    }
 }
 
 void glCallList( GLuint list ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    RECORD_COMPAT_COMMAND(glCallList(list))
+    compatibility_manager()->call_list(list);
 }
 
 void glCallLists( GLsizei n, GLenum type, const GLvoid *lists ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    if (n < 0)
+    {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, GL_INVALID_VALUE);
+        return;
+    }
+    auto values = std::make_shared<std::vector<GLuint>>();
+    const auto* bytes = static_cast<const uint8_t*>(lists);
+    for (GLsizei i = 0; i < n; ++i)
+    {
+        GLuint value = 0;
+        switch (type)
+        {
+            case GL_BYTE: value = static_cast<const GLbyte*>(lists)[i]; break;
+            case GL_UNSIGNED_BYTE: value = bytes[i]; break;
+            case GL_SHORT: value = static_cast<const GLshort*>(lists)[i]; break;
+            case GL_UNSIGNED_SHORT: value = static_cast<const GLushort*>(lists)[i]; break;
+            case GL_INT: value = static_cast<const GLint*>(lists)[i]; break;
+            case GL_UNSIGNED_INT: value = static_cast<const GLuint*>(lists)[i]; break;
+            case GL_FLOAT: value = static_cast<const GLfloat*>(lists)[i]; break;
+            case GL_2_BYTES: value = (bytes[i * 2] << 8) | bytes[i * 2 + 1]; break;
+            case GL_3_BYTES: value = (bytes[i * 3] << 16) | (bytes[i * 3 + 1] << 8) | bytes[i * 3 + 2]; break;
+            case GL_4_BYTES: value = (GLuint(bytes[i * 4]) << 24) | (bytes[i * 4 + 1] << 16) |
+                                    (bytes[i * 4 + 2] << 8) | bytes[i * 4 + 3]; break;
+            default:
+                GET_CONTEXT(context)
+                SET_GL_ERROR(context, GL_INVALID_ENUM);
+                return;
+        }
+        values->push_back(value);
+    }
+    auto* manager = compatibility_manager();
+    auto execute = [manager, values]()
+    {
+        for (const auto value : *values) manager->call_list(manager->list_base + value);
+    };
+    if (!manager->record_command(execute)) execute();
 }
 
 void glListBase( GLuint base ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    RECORD_COMPAT_COMMAND(glListBase(base))
+    compatibility_manager()->list_base = base;
 }
 
 
@@ -638,187 +706,120 @@ void glListBase( GLuint base ){
  */
 
 void glBegin( GLenum mode ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    RECORD_COMPAT_COMMAND(glBegin(mode))
+    if (!compatibility_manager()->begin_immediate(mode))
+    {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, GL_INVALID_OPERATION);
+    }
 }
 
 void glEnd( void ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    RECORD_COMPAT_COMMAND(glEnd())
+    if (!compatibility_manager()->end_immediate())
+    {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, GL_INVALID_OPERATION);
+    }
 }
 
 
 
 void glVertex2d( GLdouble x, GLdouble y ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(x, y, 0.0f, 1.0f);
 }
 
 void glVertex2f( GLfloat x, GLfloat y ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(x, y, 0.0f, 1.0f);
 }
 
 void glVertex2i( GLint x, GLint y ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(x, y, 0.0f, 1.0f);
 }
 
 void glVertex2s( GLshort x, GLshort y ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(x, y, 0.0f, 1.0f);
 }
 
 void glVertex3d( GLdouble x, GLdouble y, GLdouble z ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(x, y, z, 1.0f);
 }
 
 void glVertex3f( GLfloat x, GLfloat y, GLfloat z ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(x, y, z, 1.0f);
 }
 
 void glVertex3i( GLint x, GLint y, GLint z ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(x, y, z, 1.0f);
 }
 
 void glVertex3s( GLshort x, GLshort y, GLshort z ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(x, y, z, 1.0f);
 }
 
 void glVertex4d( GLdouble x, GLdouble y, GLdouble z, GLdouble w ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(x, y, z, w);
 }
 
 void glVertex4f( GLfloat x, GLfloat y, GLfloat z, GLfloat w ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    RECORD_COMPAT_COMMAND(glVertex4f(x, y, z, w))
+    compatibility_manager()->immediate_vertex(glm::vec4(x, y, z, w));
 }
 
 void glVertex4i( GLint x, GLint y, GLint z, GLint w ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(x, y, z, w);
 }
 
 void glVertex4s( GLshort x, GLshort y, GLshort z, GLshort w ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(x, y, z, w);
 }
 
 void glVertex2dv( const GLdouble *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], 0.0f, 1.0f);
 }
 
 void glVertex2fv( const GLfloat *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], 0.0f, 1.0f);
 }
 
 void glVertex2iv( const GLint *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], 0.0f, 1.0f);
 }
 
 void glVertex2sv( const GLshort *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], 0.0f, 1.0f);
 }
 
 void glVertex3dv( const GLdouble *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], v[2], 1.0f);
 }
 
 void glVertex3fv( const GLfloat *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], v[2], 1.0f);
 }
 
 void glVertex3iv( const GLint *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], v[2], 1.0f);
 }
 
 void glVertex3sv( const GLshort *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], v[2], 1.0f);
 }
 
 void glVertex4dv( const GLdouble *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], v[2], v[3]);
 }
 
 void glVertex4fv( const GLfloat *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], v[2], v[3]);
 }
 
 void glVertex4iv( const GLint *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], v[2], v[3]);
 }
 
 void glVertex4sv( const GLshort *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glVertex4f(v[0], v[1], v[2], v[3]);
 }
 
 
@@ -838,10 +839,8 @@ void glNormal3d( GLdouble nx, GLdouble ny, GLdouble nz ){
 }
 
 void glNormal3f( GLfloat nx, GLfloat ny, GLfloat nz ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    RECORD_COMPAT_COMMAND(glNormal3f(nx, ny, nz))
+    compatibility_manager()->get_fpe_state()->current_normal = glm::vec3(nx, ny, nz);
 }
 
 void glNormal3i( GLint nx, GLint ny, GLint nz ){
@@ -982,10 +981,7 @@ void glColor3d( GLdouble red, GLdouble green, GLdouble blue ){
 }
 
 void glColor3f( GLfloat red, GLfloat green, GLfloat blue ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glColor4f(red, green, blue, 1.0f);
 }
 
 void glColor3i( GLint red, GLint green, GLint blue ){
@@ -1038,10 +1034,8 @@ void glColor4d( GLdouble red, GLdouble green, GLdouble blue, GLdouble alpha ){
 }
 
 void glColor4f( GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    RECORD_COMPAT_COMMAND(glColor4f(red, green, blue, alpha))
+    compatibility_manager()->get_fpe_state()->current_color = glm::vec4(red, green, blue, alpha);
 }
 
 void glColor4i( GLint red, GLint green, GLint blue, GLint alpha ){
@@ -1059,10 +1053,7 @@ void glColor4s( GLshort red, GLshort green, GLshort blue, GLshort alpha ){
 }
 
 void glColor4ub( GLubyte red, GLubyte green, GLubyte blue, GLubyte alpha ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glColor4f(red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f);
 }
 
 void glColor4ui( GLuint red, GLuint green, GLuint blue, GLuint alpha ){
@@ -1152,10 +1143,7 @@ void glColor4dv( const GLdouble *v ){
 }
 
 void glColor4fv( const GLfloat *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glColor4f(v[0], v[1], v[2], v[3]);
 }
 
 void glColor4iv( const GLint *v ){
@@ -1196,227 +1184,131 @@ void glColor4usv( const GLushort *v ){
 
 
 void glTexCoord1d( GLdouble s ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, 0.0f, 0.0f, 1.0f);
 }
 
 void glTexCoord1f( GLfloat s ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, 0.0f, 0.0f, 1.0f);
 }
 
 void glTexCoord1i( GLint s ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, 0.0f, 0.0f, 1.0f);
 }
 
 void glTexCoord1s( GLshort s ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, 0.0f, 0.0f, 1.0f);
 }
 
 void glTexCoord2d( GLdouble s, GLdouble t ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, 0.0f, 1.0f);
 }
 
 void glTexCoord2f( GLfloat s, GLfloat t ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, 0.0f, 1.0f);
 }
 
 void glTexCoord2i( GLint s, GLint t ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, 0.0f, 1.0f);
 }
 
 void glTexCoord2s( GLshort s, GLshort t ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, 0.0f, 1.0f);
 }
 
 void glTexCoord3d( GLdouble s, GLdouble t, GLdouble r ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, r, 1.0f);
 }
 
 void glTexCoord3f( GLfloat s, GLfloat t, GLfloat r ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, r, 1.0f);
 }
 
 void glTexCoord3i( GLint s, GLint t, GLint r ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, r, 1.0f);
 }
 
 void glTexCoord3s( GLshort s, GLshort t, GLshort r ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, r, 1.0f);
 }
 
 void glTexCoord4d( GLdouble s, GLdouble t, GLdouble r, GLdouble q ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, r, q);
 }
 
 void glTexCoord4f( GLfloat s, GLfloat t, GLfloat r, GLfloat q ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, r, q);
 }
 
 void glTexCoord4i( GLint s, GLint t, GLint r, GLint q ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, r, q);
 }
 
 void glTexCoord4s( GLshort s, GLshort t, GLshort r, GLshort q ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, s, t, r, q);
 }
 
 void glTexCoord1dv( const GLdouble *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], 0.0f, 0.0f, 1.0f);
 }
 
 void glTexCoord1fv( const GLfloat *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], 0.0f, 0.0f, 1.0f);
 }
 
 void glTexCoord1iv( const GLint *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], 0.0f, 0.0f, 1.0f);
 }
 
 void glTexCoord1sv( const GLshort *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], 0.0f, 0.0f, 1.0f);
 }
 
 void glTexCoord2dv( const GLdouble *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], 0.0f, 1.0f);
 }
 
 void glTexCoord2fv( const GLfloat *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], 0.0f, 1.0f);
 }
 
 void glTexCoord2iv( const GLint *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], 0.0f, 1.0f);
 }
 
 void glTexCoord2sv( const GLshort *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], 0.0f, 1.0f);
 }
 
 void glTexCoord3dv( const GLdouble *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], v[2], 1.0f);
 }
 
 void glTexCoord3fv( const GLfloat *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], v[2], 1.0f);
 }
 
 void glTexCoord3iv( const GLint *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], v[2], 1.0f);
 }
 
 void glTexCoord3sv( const GLshort *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], v[2], 1.0f);
 }
 
 void glTexCoord4dv( const GLdouble *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], v[2], v[3]);
 }
 
 void glTexCoord4fv( const GLfloat *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], v[2], v[3]);
 }
 
 void glTexCoord4iv( const GLint *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], v[2], v[3]);
 }
 
 void glTexCoord4sv( const GLshort *v ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(GL_TEXTURE0, v[0], v[1], v[2], v[3]);
 }
 
 
@@ -1813,9 +1705,16 @@ void glInterleavedArrays( GLenum format, GLsizei stride, const GLvoid *pointer )
  */
 
 void glShadeModel( GLenum mode ){
+    RECORD_COMPAT_COMMAND(glShadeModel(mode))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
-    NOT_IMPLEMENTED
+    if (mode != GL_FLAT && mode != GL_SMOOTH)
+    {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, GL_INVALID_ENUM);
+        return;
+    }
+    compatibility_manager()->shade_model = mode;
 
 }
 
@@ -2564,117 +2463,55 @@ void glGetTexGeniv( GLenum coord, GLenum pname, GLint *params ){
 
 
 
-void glTexEnvf( GLenum target, GLenum pname, GLfloat param ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-    //NOT_IMPLEMENTED
-    
+void glTexEnvf(GLenum target, GLenum pname, GLfloat param) {
+    if (pname == GL_TEXTURE_ENV_COLOR) {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, GL_INVALID_ENUM);
+        return;
+    }
     glTexEnvfv(target, pname, &param);
-
 }
 
-void glTexEnvi( GLenum target, GLenum pname, GLint param ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-    //NOT_IMPLEMENTED
-    
-    glTexEnviv(target, pname, &param);
-
+void glTexEnvi(GLenum target, GLenum pname, GLint param) {
+    glTexEnvf(target, pname, static_cast<GLfloat>(param));
 }
 
-void glTexEnvfv( GLenum target, GLenum pname, const GLfloat *params ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-    //NOT_IMPLEMENTED
-    
-    GET_CONTEXT(in_context_p)
-    OpenGL::IContextObjectManagers* frontend_object_managers_ptr = in_context_p;
-    
-    auto fpe_manager_ptr = frontend_object_managers_ptr->get_compatibility_manager_ptr();
-    vkgl_assert(fpe_manager_ptr != nullptr);
-    
-    auto fpe_state_ptr		= fpe_manager_ptr->get_fpe_state();
-    
-    if (target == GL_TEXTURE_ENV){
-        switch(pname)
-        {
-            case GL_TEXTURE_ENV_COLOR:
-            {
-            	for (int i = 0; i < 4; i++) fpe_state_ptr->texture_env.texture_env_color.at(fpe_state_ptr->state.current_active_texture_unit)[i] = params[i];
-            	
-            	break;
-            }
-            default:
-            {
-            	vkgl_assert_fail();
-            }
-        }
+void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params) {
+    std::array<GLfloat, 4> values = {{params[0], 0, 0, 0}};
+    if (pname == GL_TEXTURE_ENV_COLOR) std::copy_n(params, 4, values.begin());
+    RECORD_COMPAT_COMMAND(glTexEnvfv(target, pname, values.data()))
+    const auto error = compatibility_manager()->set_texture_env(target, pname, values.data());
+    if (error != GL_NO_ERROR) {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, error);
     }
-
 }
 
-void glTexEnviv( GLenum target, GLenum pname, const GLint *params ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-    //NOT_IMPLEMENTED
-    
-    GET_CONTEXT(in_context_p)
-    OpenGL::IContextObjectManagers* frontend_object_managers_ptr = in_context_p;
-    
-    auto fpe_manager_ptr = frontend_object_managers_ptr->get_compatibility_manager_ptr();
-    vkgl_assert(fpe_manager_ptr != nullptr);
-    
-    auto fpe_state_ptr		= fpe_manager_ptr->get_fpe_state();
-    
-    if (target == GL_TEXTURE_ENV){
-        switch(pname)
-        {
-            case GL_TEXTURE_ENV_MODE:
-            {
-            	fpe_state_ptr->texture_env.texture_env_mode.at(fpe_state_ptr->state.current_active_texture_unit) = *params;
-            	
-            	break;
-            }
-            case GL_COMBINE_RGB:
-            case GL_COMBINE_ALPHA:
-            case GL_SOURCE0_RGB:
-            case GL_OPERAND0_RGB:
-            case GL_SOURCE0_ALPHA:
-            case GL_OPERAND0_ALPHA:
-            case GL_SOURCE1_RGB:
-            case GL_OPERAND1_RGB:
-            case GL_SOURCE1_ALPHA:
-            case GL_OPERAND1_ALPHA:
-            case GL_SOURCE2_RGB:
-            case GL_OPERAND2_RGB:
-            case GL_SOURCE2_ALPHA:
-            case GL_OPERAND2_ALPHA:
-            {
-            	vkgl_not_implemented();
-            	
-            	break;
-            }
-            default:
-            {
-            	vkgl_assert_fail();
-            }
-        }
+void glTexEnviv(GLenum target, GLenum pname, const GLint* params) {
+    GLfloat values[4] = {static_cast<GLfloat>(*params), 0, 0, 0};
+    if (pname == GL_TEXTURE_ENV_COLOR)
+        for (size_t i = 0; i < 4; ++i) values[i] = static_cast<GLfloat>(static_cast<double>(params[i]) / INT_MAX);
+    glTexEnvfv(target, pname, values);
+}
+
+void glGetTexEnvfv(GLenum target, GLenum pname, GLfloat* params) {
+    if (!compatibility_manager()->get_texture_env(target, pname, params)) {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, GL_INVALID_ENUM);
     }
-
 }
 
-void glGetTexEnvfv( GLenum target, GLenum pname, GLfloat *params ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+void glGetTexEnviv(GLenum target, GLenum pname, GLint* params) {
+    GLfloat values[4] = {};
+    if (!compatibility_manager()->get_texture_env(target, pname, values)) {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, GL_INVALID_ENUM);
+        return;
+    }
+    if (pname == GL_TEXTURE_ENV_COLOR)
+        for (size_t i = 0; i < 4; ++i) params[i] = static_cast<GLint>(values[i] * static_cast<double>(INT_MAX));
+    else *params = static_cast<GLint>(values[0]);
 }
-
-void glGetTexEnviv( GLenum target, GLenum pname, GLint *params ){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
-}
-
-
-
 
 /* 1.1 functions */
 
@@ -3211,17 +3048,11 @@ void glMultiTexCoord2dv (GLenum target, const GLdouble *v){
 }
 
 void glMultiTexCoord2f (GLenum target, GLfloat s, GLfloat t){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord4f(target, s, t, 0.0f, 1.0f);
 }
 
 void glMultiTexCoord2fv (GLenum target, const GLfloat *v){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    glMultiTexCoord2f(target, v[0], v[1]);
 }
 
 void glMultiTexCoord2i (GLenum target, GLint s, GLint t){
@@ -3323,10 +3154,10 @@ void glMultiTexCoord4dv (GLenum target, const GLdouble *v){
 }
 
 void glMultiTexCoord4f (GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q){
-    FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
-
-    NOT_IMPLEMENTED
-
+    RECORD_COMPAT_COMMAND(glMultiTexCoord4f(target, s, t, r, q))
+    const auto unit = target - GL_TEXTURE0;
+    auto* state = compatibility_manager()->get_fpe_state();
+    if (unit < state->current_tex_coords.size()) state->current_tex_coords[unit] = glm::vec4(s, t, r, q);
 }
 
 void glMultiTexCoord4fv (GLenum target, const GLfloat *v){
@@ -3752,12 +3583,14 @@ void glWindowPos3sv (const GLshort *v){
 // GL_VERSION_1_0
 
 void glCullFace (GLenum mode){
+    RECORD_COMPAT_COMMAND(glCullFace(mode))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     return OpenGL::vkglCullFace (mode);
 }
 
 void glFrontFace (GLenum mode){
+    RECORD_COMPAT_COMMAND(glFrontFace(mode))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     return OpenGL::vkglFrontFace (mode);
@@ -4004,18 +3837,21 @@ void glStencilMask (GLuint mask){
 }
 
 void glColorMask (GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha){
+    RECORD_COMPAT_COMMAND(glColorMask(red, green, blue, alpha))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     return OpenGL::vkglColorMask (red, green, blue, alpha);
 }
 
 void glDepthMask (GLboolean flag){
+    RECORD_COMPAT_COMMAND(glDepthMask(flag))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     return OpenGL::vkglDepthMask (flag);
 }
 
 void glDisable (GLenum cap){
+    RECORD_COMPAT_COMMAND(glDisable(cap))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     GET_CONTEXT(in_context_p)
@@ -4087,6 +3923,7 @@ void glDisable (GLenum cap){
 }
 
 void glEnable (GLenum cap){
+    RECORD_COMPAT_COMMAND(glEnable(cap))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     GET_CONTEXT(in_context_p)
@@ -4171,6 +4008,7 @@ void glFlush (void){
 }
 
 void glBlendFunc (GLenum sfactor, GLenum dfactor){
+    RECORD_COMPAT_COMMAND(glBlendFunc(sfactor, dfactor))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     return OpenGL::vkglBlendFunc (sfactor, dfactor);
@@ -4195,6 +4033,7 @@ void glStencilOp (GLenum fail, GLenum zfail, GLenum zpass){
 }
 
 void glDepthFunc (GLenum func){
+    RECORD_COMPAT_COMMAND(glDepthFunc(func))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     return OpenGL::vkglDepthFunc (func);
@@ -4227,12 +4066,14 @@ void glReadPixels (GLint x, GLint y, GLsizei width, GLsizei height, GLenum forma
 void glGetBooleanv (GLenum pname, GLboolean *data){
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
+    if (get_compatibility_parameter(pname, data)) return;
     return OpenGL::vkglGetBooleanv (pname, data);
 }
 
 void glGetDoublev (GLenum pname, GLdouble *data){
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
+    if (get_compatibility_parameter(pname, data)) return;
     return OpenGL::vkglGetDoublev (pname, data);
 }
 
@@ -4245,12 +4086,14 @@ GLenum glGetError (void){
 void glGetFloatv (GLenum pname, GLfloat *data){
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
+    if (get_compatibility_parameter(pname, data)) return;
     return OpenGL::vkglGetFloatv (pname, data);
 }
 
 void glGetIntegerv (GLenum pname, GLint *data){
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
+    if (get_compatibility_parameter(pname, data)) return;
     switch (pname)
     {
     	case GL_MAX_TEXTURE_COORDS:		*data = VKGL_MAX_TEXTURE_COORDS; break;
@@ -4392,6 +4235,14 @@ void glViewport (GLint x, GLint y, GLsizei width, GLsizei height){
 // GL_VERSION_1_1
 
 void glDrawArrays (GLenum mode, GLint first, GLsizei count){
+    if (first < 0 || count < 0 || first > INT_MAX - count)
+    {
+        GET_CONTEXT(context)
+        SET_GL_ERROR(context, GL_INVALID_VALUE);
+        return;
+    }
+    if (count == 0) return;
+    if (compatibility_manager()->record_draw_arrays(mode, first, count)) return;
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     GET_CONTEXT(in_context_p)
@@ -4402,7 +4253,7 @@ void glDrawArrays (GLenum mode, GLint first, GLsizei count){
     
     auto fpe_state_ptr		= fpe_manager_ptr->get_fpe_state();
     
-    bool result = false;vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
+    bool result = false;
     
     const auto current_bound_buffer = fpe_state_ptr->state.current_bound_buffer;
     const auto current_bound_program = fpe_state_ptr->state.current_bound_program;
@@ -4410,29 +4261,30 @@ void glDrawArrays (GLenum mode, GLint first, GLsizei count){
     
     auto fpe_program 			= current_bound_program;
     
-    result = fpe_manager_ptr->update_fpe_vertex_buffers(first + count);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
-    vkgl_assert(result != false);
+    result = fpe_manager_ptr->update_fpe_vertex_buffers(first + count);
+    if (!result) return;
     
     if (fpe_program == 0)
-    {vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
-    	fpe_program = fpe_manager_ptr->get_fpe_program();vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
-    	vkgl_assert(fpe_program != 0);
+    {
+        fpe_program = fpe_manager_ptr->get_fpe_program();
+        if (fpe_program == 0) return;
     
-        OpenGL::vkglUseProgram(fpe_program);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
+        OpenGL::vkglUseProgram(fpe_program);
     }
     
-    result = fpe_manager_ptr->update_fpe_uniform_resources(fpe_program);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
+    result = fpe_manager_ptr->update_fpe_uniform_resources(fpe_program);
     vkgl_assert(result != false);
     
-    result = fpe_manager_ptr->begin_fpe_vao(fpe_program);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
+    result = fpe_manager_ptr->begin_fpe_vao(fpe_program);
     vkgl_assert(result != false);
 	
-    OpenGL::vkglDrawArrays (mode, first, count);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
+    if (mode == GL_QUADS) fpe_manager_ptr->draw_quad_arrays(first, count);
+    else OpenGL::vkglDrawArrays(mode, first, count);
     
-    result = fpe_manager_ptr->end_fpe_vao(fpe_program);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
+    result = fpe_manager_ptr->end_fpe_vao(fpe_program);
     vkgl_assert(result != false);
     
-    OpenGL::vkglUseProgram(current_bound_program);vkgl_printf("line = %d file = %s", __LINE__, __FILE__);
+    OpenGL::vkglUseProgram(current_bound_program);
 }
 
 void glDrawElements (GLenum mode, GLsizei count, GLenum type, const void *indices){
@@ -4456,8 +4308,8 @@ void glDrawElements (GLenum mode, GLsizei count, GLenum type, const void *indice
     
     if (fpe_program == 0)
     {
-    	fpe_program = fpe_manager_ptr->get_fpe_program();
-    	vkgl_assert(fpe_program != 0);
+        fpe_program = fpe_manager_ptr->get_fpe_program();
+        if (fpe_program == 0) return;
     
         OpenGL::vkglUseProgram(fpe_program);
     }
@@ -4486,6 +4338,7 @@ void glGetPointerv (GLenum pname, void **params){
 }
 
 void glPolygonOffset (GLfloat factor, GLfloat units){
+    RECORD_COMPAT_COMMAND(glPolygonOffset(factor, units))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     return OpenGL::vkglPolygonOffset (factor, units);
@@ -4528,6 +4381,7 @@ void glTexSubImage2D (GLenum target, GLint level, GLint xoffset, GLint yoffset, 
 }
 
 void glBindTexture (GLenum target, GLuint texture){
+    RECORD_COMPAT_COMMAND(glBindTexture(target, texture))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     return OpenGL::vkglBindTexture (target, texture);
@@ -4576,8 +4430,8 @@ void glDrawRangeElements (GLenum mode, GLuint start, GLuint end, GLsizei count, 
     
     if (fpe_program == 0)
     {
-    	fpe_program = fpe_manager_ptr->get_fpe_program();
-    	vkgl_assert(fpe_program != 0);
+        fpe_program = fpe_manager_ptr->get_fpe_program();
+        if (fpe_program == 0) return;
     
         OpenGL::vkglUseProgram(fpe_program);
     }
@@ -4622,6 +4476,7 @@ void glCopyTexSubImage3D (GLenum target, GLint level, GLint xoffset, GLint yoffs
 // GL_VERSION_1_3
 
 void glActiveTexture (GLenum texture){
+    RECORD_COMPAT_COMMAND(glActiveTexture(texture))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     GET_CONTEXT(in_context_p)
@@ -4632,7 +4487,7 @@ void glActiveTexture (GLenum texture){
     
     auto fpe_state_ptr		= fpe_manager_ptr->get_fpe_state();
     
-    fpe_state_ptr->state.current_active_texture_unit = texture;
+    fpe_state_ptr->state.current_active_texture_unit = texture - GL_TEXTURE0;
 
     return OpenGL::vkglActiveTexture (texture);
 }
@@ -4690,6 +4545,7 @@ void glGetCompressedTexImage (GLenum target, GLint level, void *img){
 // GL_VERSION_1_4
 
 void glBlendFuncSeparate (GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha){
+    RECORD_COMPAT_COMMAND(glBlendFuncSeparate(sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha))
     FUN_ENTRY_GLAPI_CALL(DEBUG_DEPTH);
 
     return OpenGL::vkglBlendFuncSeparate (sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha);
@@ -5100,6 +4956,9 @@ void glLinkProgram (GLuint program){
     
     OpenGL::vkglLinkProgram (program);
     
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked) return;
     auto result	= fpe_manager_ptr->create_program_state(program);
     vkgl_assert(result);
 }

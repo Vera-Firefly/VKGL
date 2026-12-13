@@ -18,6 +18,11 @@ namespace OpenGL
 
 	typedef struct FpeState
 	{
+        glm::vec4 current_color = glm::vec4(1.0f);
+        glm::vec3 current_normal = glm::vec3(0.0f, 0.0f, 1.0f);
+        std::array<glm::vec4, 8> current_tex_coords = {{glm::vec4(0, 0, 0, 1), glm::vec4(0, 0, 0, 1),
+            glm::vec4(0, 0, 0, 1), glm::vec4(0, 0, 0, 1), glm::vec4(0, 0, 0, 1),
+            glm::vec4(0, 0, 0, 1), glm::vec4(0, 0, 0, 1), glm::vec4(0, 0, 0, 1)}};
 		/* internal type declaration */
 		typedef struct FpeMatrix
 		{
@@ -175,7 +180,7 @@ namespace OpenGL
     		{
     			uint32_t 		bound_buffer;
     			uint32_t 		fpe_buffer;
-    			GLsizei 		fpe_buffer_size;
+                uintptr_t       fpe_offset;
     			bool			enabled;
     			
     			GLint			size;
@@ -191,7 +196,7 @@ namespace OpenGL
                             )
     				:bound_buffer  (0),
     				fpe_buffer		(0),
-    				fpe_buffer_size(0),
+                fpe_offset     (0),
     				enabled		  (false),
     				size		  (in_size),
     				type		  (in_type),
@@ -223,6 +228,23 @@ namespace OpenGL
 		
 		typedef struct FpeTextureEnv
 		{
+            struct Combine {
+                GLint rgb = GL_MODULATE;
+                GLint alpha = GL_MODULATE;
+                std::array<GLint, 3> rgb_sources = {{GL_TEXTURE, GL_PREVIOUS, GL_CONSTANT}};
+                std::array<GLint, 3> alpha_sources = {{GL_TEXTURE, GL_PREVIOUS, GL_CONSTANT}};
+                std::array<GLint, 3> rgb_operands = {{GL_SRC_COLOR, GL_SRC_COLOR, GL_SRC_ALPHA}};
+                std::array<GLint, 3> alpha_operands = {{GL_SRC_ALPHA, GL_SRC_ALPHA, GL_SRC_ALPHA}};
+                GLint rgb_scale = 1;
+                GLint alpha_scale = 1;
+                bool operator==(const Combine& other) const {
+                    return rgb == other.rgb && alpha == other.alpha && rgb_sources == other.rgb_sources &&
+                        alpha_sources == other.alpha_sources && rgb_operands == other.rgb_operands &&
+                        alpha_operands == other.alpha_operands && rgb_scale == other.rgb_scale && alpha_scale == other.alpha_scale;
+                }
+            };
+
+			std::vector<Combine> combine;
 			std::vector<GLint> texture_env_mode;
 			std::vector<glm::vec4> texture_env_color;
 		

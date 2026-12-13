@@ -6,6 +6,9 @@
 #define VKGL_GL_COMPATIBILITY_MANAGER_H
 
 #include "OpenGL/types.h"
+#include <functional>
+#include <map>
+#include <unordered_set>
 
 namespace OpenGL
 {
@@ -16,6 +19,27 @@ namespace OpenGL
         ~GLCompatibilityManager();
 
 		OpenGL::FpeState*		get_fpe_state(void);
+        GLuint allocate_lists(GLsizei range);
+        void delete_lists(GLuint first, GLsizei range);
+        bool is_list(GLuint list) const;
+        bool begin_list(GLuint list, GLenum mode);
+        bool end_list();
+        void call_list(GLuint list);
+        bool record_command(std::function<void()> command);
+        bool is_compiling_list() const;
+        bool record_draw_arrays(GLenum mode, GLint first, GLsizei count);
+        void draw_quad_arrays(GLint first, GLsizei count);
+        bool begin_immediate(GLenum mode);
+        bool end_immediate();
+        void immediate_vertex(const glm::vec4& vertex);
+        void push_matrix();
+        bool pop_matrix();
+        bool get_parameter(GLenum name, GLdouble* values, uint32_t& count) const;
+        GLenum set_texture_env(GLenum target, GLenum name, const GLfloat* values);
+        bool get_texture_env(GLenum target, GLenum name, GLfloat* values) const;
+        static std::string texture_combine_code(size_t unit, const FpeState::FpeTextureEnv::Combine& combine);
+        GLuint list_base = 0;
+        GLenum shade_model = GL_SMOOTH;
 		
 		uint32_t 					get_fpe_program				(void);
 		bool 						update_fpe_vertex_buffers    (GLsizei in_vertex_num);
@@ -40,6 +64,7 @@ namespace OpenGL
             bool    EnableNormalize;
             std::vector<bool>    EnableTextureUnit;
             std::vector<GLint>    TextureEnvMode;
+            std::vector<FpeState::FpeTextureEnv::Combine> TextureCombine;
             bool    EnableLighting;
             GLint	LightModelMode;
             std::vector<bool>    EnableLight;
@@ -53,6 +78,7 @@ namespace OpenGL
             std::vector<bool>    EnableTexMatrix;
             bool    EnableNormal;
             bool    EnableColor;
+            bool    FlatShading;
             
             
         	bool 		operator==(const FpeProgramInfo& in_obj) const;
@@ -62,6 +88,8 @@ namespace OpenGL
         
         struct FpeProgramState
 		{
+            bool fixed_function = false;
+            std::unordered_map<GLint, std::vector<uint8_t>> uniform_values;
 			struct AttributeLocations
 			{
 				uint32_t color;
@@ -215,13 +243,34 @@ namespace OpenGL
 
         /* Private functions */
 
-        bool init_fpe_state();
-        
         OpenGL::FpeState::FpeVertexArrays::FpeClientArray* get_fpe_client_array_ptr(uint32_t in_index);
 
         /* Private variables */
         
         OpenGL::FpeState					m_fpe_state;
+        std::vector<uint32_t>               m_fpe_vertex_buffers;
+        GLuint m_fpe_quad_buffer = 0;
+        GLsizei m_fpe_quad_vertices = 0;
+        GLuint m_fpe_vao = 0;
+        bool m_fpe_vao_bound = false;
+        std::unordered_map<GLuint, GLuint>* m_display_list_vaos = nullptr;
+        std::unordered_set<GLuint> m_fpe_enabled_attributes;
+        struct ImmediateVertex {
+            glm::vec4 position;
+            glm::vec4 color;
+            glm::vec3 normal;
+            std::array<glm::vec4, 8> tex_coords;
+        };
+        std::vector<ImmediateVertex> m_immediate_vertices;
+        GLenum m_immediate_mode = GL_TRIANGLES;
+        bool m_in_begin = false;
+        using DisplayList = std::vector<std::function<void()>>;
+        std::map<GLuint, std::shared_ptr<DisplayList>> m_display_lists;
+        std::shared_ptr<DisplayList> m_compiling_list;
+        GLuint m_compiling_list_id = 0;
+        GLenum m_list_mode = GL_COMPILE;
+        uint32_t m_list_depth = 0;
+        std::unordered_map<glm::mat4*, std::vector<glm::mat4>> m_matrix_stacks;
         FpeProgramInfo						m_temp_fpe_program_info;
         
         std::unordered_map<FpeProgramInfo, uint32_t, FpeProgramInfo> 	m_program_info_to_program_id_map;
