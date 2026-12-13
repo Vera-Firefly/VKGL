@@ -412,6 +412,7 @@ TIntermTyped* TIntermConstantUnion::fold(TOperator op, const TType& returnType) 
     case EOpUnpack16:
     case EOpUnpack8:
     case EOpNormalize:
+    case EOpTranspose:
         componentWise = false;
         resultSize = objectSize;
         break;
@@ -442,6 +443,14 @@ TIntermTyped* TIntermConstantUnion::fold(TOperator op, const TType& returnType) 
         }
         break;
     }
+
+    case EOpTranspose:
+        // Both matrices are column-major; the result has one row per input column.
+        for (int col = 0; col < getMatrixCols(); ++col) {
+            for (int row = 0; row < getMatrixRows(); ++row)
+                newConstArray[row * getMatrixCols() + col] = unionArray[col * getMatrixRows() + row];
+        }
+        break;
 
     case EOpAny:
     {
@@ -480,7 +489,6 @@ TIntermTyped* TIntermConstantUnion::fold(TOperator op, const TType& returnType) 
 
     case EOpDeterminant:
     case EOpMatrixInverse:
-    case EOpTranspose:
         return nullptr;
 
     default:
